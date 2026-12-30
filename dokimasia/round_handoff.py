@@ -732,14 +732,21 @@ def build_independent_model_view(
     if mailbox_profile_summary:
         dossier["mailbox_profile"] = mailbox_profile_summary
 
+    _MODEL_NEUTRAL_INCOMPLETE_MAP = {
+        "payment_links_clipped": "links_clipped",
+        "payment_link_text_clipped": "link_text_clipped",
+    }
     eff_incomplete = bool(inspection_incomplete or sig.get("inspection_incomplete"))
     if eff_incomplete:
         dossier["inspection_incomplete"] = True
-        inc_reasons = [
-            _clean_str(r, 64)
-            for r in (inspection_incomplete_reasons or ())[:8]
-            if _clean_str(r, 64)
-        ]
+        inc_reasons: list[str] = []
+        for raw_reason in (inspection_incomplete_reasons or ())[:8]:
+            clean_r = _clean_str(raw_reason, 64)
+            if not clean_r:
+                continue
+            mapped = _MODEL_NEUTRAL_INCOMPLETE_MAP.get(clean_r, clean_r)
+            if mapped not in inc_reasons:
+                inc_reasons.append(mapped)
         if inc_reasons:
             dossier["inspection_incomplete_reasons"] = inc_reasons
 

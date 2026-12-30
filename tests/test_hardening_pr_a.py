@@ -813,6 +813,7 @@ class ReviewBlockerRegressionTests(unittest.TestCase):
             },
             verdict_obj=classify.Verdict(verdict="safe", confidence=0.78, category="personal", asks_for={"personal_data": True}),
             payment={},
+            relation={"in_n": 2, "out_n": 1, "in_junk": 0},
             inv_result={"verdict": "safe", "confidence": 0.96},
             required_investigation=True,
         )

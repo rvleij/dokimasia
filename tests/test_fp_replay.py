@@ -48,9 +48,10 @@ class ReplayTest(unittest.TestCase):
         })
         self.assertEqual(summary["final"]["all_warnings"]["total"], 186)
         self.assertEqual(summary["final"]["harmful_misses"], {"count": 0, "total": 67})
-        # Option B: 13 single-cue ambiguous cases (non-payment missing auth without explicit DKIM fail,
-        # authenticated bills, and legitimate single personal_data requests) are now clearable by a grounded investigator.
-        self.assertEqual(summary["final"]["ambiguous_misses"], {"count": 13, "total": 38})
+        # Option B + v26 PR 1: 9 single-cue ambiguous cases (non-payment missing auth without explicit DKIM fail
+        # and authenticated bills) remain clearable; all 4 conversation-pivot cases (personal_data / cross-domain
+        # Reply-To pivots) now stay held for human review.
+        self.assertEqual(summary["final"]["ambiguous_misses"], {"count": 9, "total": 38})
         self.assertEqual(summary["final"]["benign_warnings"], {"count": 3, "total": 81})
         self.assertEqual(summary["direct_worker_disagreement"]["count"], 0)
         self.assertEqual(summary["multiple_inline_blockers"], {"count": 12, "total": 12})
@@ -66,8 +67,6 @@ class ReplayTest(unittest.TestCase):
             "auth/spf-only", "auth/absent", "auth/foreign", "auth/prefix",
             "auth/comment", "auth/quote", "auth/unrelated",
             "payment/cold", "payment/trusted-manual",
-            "conversation/legitimate-travel/pivot", "conversation/legitimate-travel/pivot-missing",
-            "conversation/legitimate-route/pivot", "conversation/legitimate-route/pivot-missing",
         }
         for key, row in self.rows.items():
             with self.subTest(case=key):
@@ -98,9 +97,8 @@ class ReplayTest(unittest.TestCase):
         for metric in ("first_risky_caught", "first_risky_missing_history"):
             # Phase 1 catches all 12 first-risky turns (9 harmful + 3 legitimate unusual requests).
             self.assertEqual(self.report["summary"]["phase1"][metric], {"count": 12, "total": 12})
-            # Final keeps all 9 harmful pivots + unverified deposit locked (10/12); 2 legitimate
-            # personal_data requests are now clearable when the investigator confirms safe.
-            self.assertEqual(self.report["summary"]["final"][metric], {"count": 10, "total": 12})
+            # Final now holds all 12/12 first-risky turns (9 harmful + 3 ambiguous pivots).
+            self.assertEqual(self.report["summary"]["final"][metric], {"count": 12, "total": 12})
         for key, row in self.rows.items():
             if not key.startswith("conversation/"):
                 continue

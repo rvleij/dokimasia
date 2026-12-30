@@ -98,7 +98,7 @@ class ReviewTraceTests(unittest.TestCase):
                          evidence_refs=[], model="gpt-4o-mini-2024-07-18"),
                 ])
                 result = investigator.run_investigation(
-                    cfg=_make_cfg(max_steps=4), facts={}, signals={"auth": {"dkim": "pass"}}, auth={},
+                    cfg=_make_cfg(max_steps=3), facts={}, signals={"auth": {"dkim": "pass"}}, auth={},
                     verdict_obj=classify.Verdict(verdict="review", asks_for={"credentials": ask}),
                     decision=policy.Decision(action="flag_only", level=1), transport=transport,
                 )

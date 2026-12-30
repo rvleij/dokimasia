@@ -3062,6 +3062,21 @@ def upgrade_action(
     return "flag_only", "red", "uncorroborated"
 
 
+_CORRESPONDENCE_GROUNDING_TOOLS = frozenset({
+    "get_thread_history",
+    "get_sender_history",
+    "get_org_peer_history",
+    "search_mailbox_body",
+    "get_baselines_and_payments",
+})
+_DOMAIN_GROUNDING_TOOLS = frozenset({
+    "get_passive_domain_intel",
+    "verify_sender_website_iban",
+    "query_web_entity",
+})
+_ALL_GROUNDING_TOOLS = _CORRESPONDENCE_GROUNDING_TOOLS | _DOMAIN_GROUNDING_TOOLS
+
+
 def verify_evidence_contract(
     *,
     phase1_level: int,
@@ -3083,6 +3098,7 @@ def verify_evidence_contract(
     iban_website_proof: dict | None = None,
     mailbox_profile: Any = None,
     identity_ctx: dict | None = None,
+    thread_pivot: dict | None = None,
     required_investigation: bool = False,
     require_tool_grounding: bool = False,
     phase1_action: str = "",
@@ -3105,6 +3121,8 @@ def verify_evidence_contract(
     sig = signals if isinstance(signals, dict) else {}
     inv = inv_result if isinstance(inv_result, dict) else {}
     ev = tool_evidence if isinstance(tool_evidence, dict) else {}
+    asks = getattr(verdict_obj, "asks_for", None) or {}
+    inv_asks = inv.get("asks_for") if isinstance(inv.get("asks_for"), dict) else {}
 
     evidence_refs = [
         str(r).strip()[:160]
@@ -3315,10 +3333,8 @@ def verify_evidence_contract(
         # A5 safe default: Stage-1 asks remain authoritative for all vetoes; if Stage 2
         # independently reports a material sensitive ask missed in Stage 1 (e.g. hidden in
         # the body tail) while returning `safe`, refuse silent clearance (keep_human).
-        inv_asks = inv.get("asks_for") if isinstance(inv.get("asks_for"), dict) else {}
-        stage1_asks = getattr(verdict_obj, "asks_for", None) or {}
         unverified_inv_sensitive_ask = any(
-            inv_asks.get(k) is True and not stage1_asks.get(k)
+            inv_asks.get(k) is True and not asks.get(k)
             for k in MATERIAL_CONFLICT_ASKS
         )
         if review_trace.guard("unresolved_sensitive_ask", unverified_inv_sensitive_ask):
@@ -3328,7 +3344,9 @@ def verify_evidence_contract(
     if blockers:
         return decision_result("keep_human", keep_level, blockers[0], evidence_refs, blocked_reasons=blockers)
 
-    asks = getattr(verdict_obj, "asks_for", None) or {}
+    def _any_ask(*keys: str) -> bool:
+        return any(asks.get(k) is True or inv_asks.get(k) is True for k in keys)
+
     auth = sig.get("auth") if isinstance(sig.get("auth"), dict) else {}
     sig_codes = {str(c).strip().lower() for c in (sig.get("signal_codes") or ()) if c}
     has_impersonation_sig = "personal_display_impersonation" in sig_codes
@@ -3355,16 +3373,6 @@ def verify_evidence_contract(
     )
     is_local_auth = bool(auth.get("local_submission") or auth.get("local_mta_injected"))
 
-    _grounding_tools = frozenset({
-        "get_thread_history",
-        "get_sender_history",
-        "get_org_peer_history",
-        "search_mailbox_body",
-        "get_baselines_and_payments",
-        "get_passive_domain_intel",
-        "verify_sender_website_iban",
-        "query_web_entity",
-    })
     tool_outcomes_raw = ev.get("tool_outcomes")
     tools_called_raw = ev.get("tools_called")
     if isinstance(tool_outcomes_raw, list):
@@ -3372,17 +3380,28 @@ def verify_evidence_contract(
         # affirmative observed or corroborated evidence (never empty/failed/unavailable/advisory).
         tool_grounded = any(
             isinstance(item, dict)
-            and str(item.get("tool") or "").strip() in _grounding_tools
+            and str(item.get("tool") or "").strip() in _ALL_GROUNDING_TOOLS
+            and str(item.get("status") or "").strip() in ("corroborated", "observed")
+            for item in tool_outcomes_raw
+        )
+        correspondence_grounded = any(
+            isinstance(item, dict)
+            and str(item.get("tool") or "").strip() in _CORRESPONDENCE_GROUNDING_TOOLS
             and str(item.get("status") or "").strip() in ("corroborated", "observed")
             for item in tool_outcomes_raw
         )
     elif "tools_called" in ev:
         tool_grounded = any(
-            str(t).strip() in _grounding_tools
+            str(t).strip() in _ALL_GROUNDING_TOOLS
+            for t in (tools_called_raw or ())
+        )
+        correspondence_grounded = any(
+            str(t).strip() in _CORRESPONDENCE_GROUNDING_TOOLS
             for t in (tools_called_raw or ())
         )
     else:
         tool_grounded = not require_tool_grounding
+        correspondence_grounded = not require_tool_grounding
 
     # Relevant grounding required before any soft public-intelligence signal
     # (`disposable_email`, `openphish_multi_tenant_host`, or single-feed host) can clear:
@@ -3399,8 +3418,14 @@ def verify_evidence_contract(
             and _sent_detail_pi.get("user_initiated_thread") is False
         )
     )
-    _rel_in_pi, _rel_out_pi = flag_investigation._two_way_counts(relation)
-    _rel_junk_pi = int((relation or {}).get("in_junk") or 0) if isinstance(relation, dict) else 0
+    _eff_rel_pi = relation if isinstance(relation, dict) else (
+        (ev.get("baselines") or {}).get("relation")
+        if isinstance(ev.get("baselines"), dict)
+        and isinstance((ev.get("baselines") or {}).get("relation"), dict)
+        else None
+    )
+    _rel_in_pi, _rel_out_pi = flag_investigation._two_way_counts(_eff_rel_pi)
+    _rel_junk_pi = int((_eff_rel_pi or {}).get("in_junk") or 0) if isinstance(_eff_rel_pi, dict) else 0
     _cig_pi = (
         (ev.get("baselines") or {}).get("contact_identity_graph")
         if isinstance(ev.get("baselines"), dict)
@@ -3442,7 +3467,7 @@ def verify_evidence_contract(
         and bills.is_passive_iban(verdict_obj, pay)
         and not unreadable_payment_att
         and not bill_warning
-        and not any(asks.get(k) for k in ("credentials", "payment", "personal_data", "off_channel"))
+        and not _any_ask("credentials", "payment", "personal_data", "off_channel")
         and not bill_iban
     )
 
@@ -3483,34 +3508,115 @@ def verify_evidence_contract(
     is_payment_like = bool(
         synth_report["first"]["bill"]
         or active_payment_ctx
-        or asks.get("payment")
+        or _any_ask("payment")
         or getattr(v_obj, "payment_kind", "none") == "manual_payment_request"
     )
     non_bill_payment = bool(
         getattr(v_obj, "category", "") != "bill"
         and (
-            asks.get("payment")
+            _any_ask("payment")
             or getattr(v_obj, "payment_kind", "none") == "manual_payment_request"
             or active_payment_ctx
         )
     )
+
+    # Gather thread-pivot state and prior Reply-To domains from explicit parameter, signals, or ToolBelt baselines.
+    eff_thread_pivot: dict[str, Any] = {}
+    for _tp_src in (
+        thread_pivot,
+        sig.get("thread_pivot"),
+        ev.get("thread_pivot"),
+        (ev.get("baselines") or {}).get("thread_state") if isinstance(ev.get("baselines"), dict) else None,
+    ):
+        if isinstance(_tp_src, dict):
+            for _k, _v in _tp_src.items():
+                if _k not in eff_thread_pivot or not eff_thread_pivot[_k]:
+                    eff_thread_pivot[_k] = _v
+
+    prior_reply_doms: set[str] = set()
+    for _tp_src in (
+        thread_pivot,
+        sig.get("thread_pivot"),
+        ev.get("thread_pivot"),
+        (ev.get("baselines") or {}).get("thread_state") if isinstance(ev.get("baselines"), dict) else None,
+    ):
+        if not isinstance(_tp_src, dict):
+            continue
+        for _key in ("prior_reply_to_domains", "reply_to_domains"):
+            for _d in (_tp_src.get(_key) or ()):
+                _dl = str(_d or "").strip().lower().rstrip(".")
+                if not _dl:
+                    continue
+                prior_reply_doms.add(_dl)
+                _dreg = public_suffix.registrable_domain(_dl, require_known_suffix=True) or _normalize_domain(_dl)
+                if _dreg:
+                    prior_reply_doms.add(_dreg)
+
+    raw_reply_dom = str(
+        sig_facts.get("reply_domain")
+        or sig_facts.get("reply_to_domain")
+        or ""
+    ).strip().lower().rstrip(".")
+    if not raw_reply_dom:
+        _rt_addr = str(sig_facts.get("reply_to") or "").strip().lower()
+        if "@" in _rt_addr:
+            raw_reply_dom = _rt_addr.rsplit("@", 1)[-1].strip().rstrip(">").rstrip(".")
+    reply_reg = (
+        public_suffix.registrable_domain(raw_reply_dom, require_known_suffix=True)
+        or _normalize_domain(raw_reply_dom)
+    ) if raw_reply_dom else ""
+    known_thread_reply_route = bool(
+        reply_reg and (reply_reg in prior_reply_doms or raw_reply_dom in prior_reply_doms)
+    )
+    is_own_auth_rt = bool(is_local_auth or sig.get("own_auth") is True)
+    same_brand_rt = False
+    if raw_sender_dom and raw_reply_dom:
+        from .brand_domains import BUILTIN_REGISTRY as _BUILTIN_BRANDS_RT
+        _s_owners = _BUILTIN_BRANDS_RT.owners(raw_sender_dom, exclusive=True)
+        _r_owners = _BUILTIN_BRANDS_RT.owners(raw_reply_dom, exclusive=True)
+        same_brand_rt = bool(_s_owners and (_s_owners & _r_owners))
+    _sister_pairs_rt = {
+        (str(a).strip().lower(), str(b).strip().lower())
+        for a, b in (sig.get("trusted_sister_domains") or ())
+        if isinstance(a, str) and isinstance(b, str) and a.strip() and b.strip()
+    }
+    trusted_sister_rt = bool(
+        sender_reg
+        and reply_reg
+        and ((sender_reg, reply_reg) in _sister_pairs_rt or (reply_reg, sender_reg) in _sister_pairs_rt)
+    )
+    raw_cross_domain_rt = bool(
+        reply_reg
+        and sender_reg
+        and reply_reg != sender_reg
+        and not is_own_auth_rt
+        and not same_brand_rt
+        and not trusted_sister_rt
+        and not known_thread_reply_route
+    )
+    cross_domain_sig_rt = bool(
+        "cross_domain_reply_to" in sig_codes
+        and not known_thread_reply_route
+    )
     has_reply_redirect = bool(
         "freemail_reply_to" in sig_codes
         or sig.get("independent_reply_redirect") is True
+        or cross_domain_sig_rt
+        or raw_cross_domain_rt
     )
     reply_redirect_ask = bool(
         has_reply_redirect
         and (
             is_payment_like
-            or any(asks.get(k) for k in ("personal_data", "payment", "credentials", "off_channel"))
+            or _any_ask("personal_data", "payment", "credentials", "off_channel")
         )
     )
     off_channel_ask = bool(
-        asks.get("off_channel")
+        _any_ask("off_channel")
         and (
             is_payment_like
             or "callback_phishing_candidate" in sig_codes
-            or any(asks.get(k) for k in ("personal_data", "payment", "credentials"))
+            or _any_ask("personal_data", "payment", "credentials")
         )
     )
     unauth_payment = bool(
@@ -3523,7 +3629,7 @@ def verify_evidence_contract(
             is_freemail_or_shared
             or not sender_reg
             or is_payment_like
-            or any(asks.get(k) for k in ("personal_data", "payment", "credentials", "off_channel"))
+            or _any_ask("personal_data", "payment", "credentials", "off_channel")
         )
     )
     ext_pay_link = False
@@ -4112,9 +4218,9 @@ def verify_evidence_contract(
 
     # Contract 4 (Option B — Balanced AI-Judge + Compound Seatbelt):
     # Allow a high-confidence safe investigator verdict to clear single-cue contextual soft flags
-    # (non-payment missing DKIM/DMARC, single personal_data/off_channel ask, authenticated business
+    # (non-payment missing DKIM/DMARC, corroborated personal_data/off_channel ask, authenticated business
     # bill without IBAN/link issues) ONLY when zero Tier-1 invariants and zero compound risk
-    # pairs fired and (when ToolBelt tracks calls) at least one grounding tool produced affirmative evidence.
+    # pairs fired and concern-matched grounding produced affirmative evidence.
     _tier1_blockers = frozenset({
         "elevated_level",
         "hard_signal",
@@ -4129,6 +4235,63 @@ def verify_evidence_contract(
         "payment_request",
         "public_intel_match",
     })
+    _thread_pivot_codes = frozenset({
+        "thread_ask_escalation",
+        "thread_channel_shift",
+        "thread_participant_shift",
+        "thread_dormant_revival",
+        "thread_cc_drop",
+        "thread_partial_cc_drop",
+        "thread_previously_flagged",
+    })
+    has_thread_pivot_signal = bool(
+        (sig_codes & _thread_pivot_codes)
+        or any(
+            eff_thread_pivot.get(k) is True
+            for k in (
+                "ask_escalation",
+                "thread_channel_shift",
+                "participant_shift",
+                "dormant_revival",
+                "cc_drop",
+                "partial_cc_drop",
+                "previously_flagged",
+            )
+        )
+    )
+    has_sensitive_correspondence_ask = _any_ask("personal_data", "off_channel")
+    user_initiated_sent_proof = bool(
+        sent_proof
+        and (
+            not isinstance(sent_detail, dict)
+            or not sent_detail
+            or sent_detail.get("user_initiated_thread") is True
+        )
+    )
+    user_initiated_callback_clearable = bool(
+        off_channel_ask
+        and user_initiated_sent_proof
+        and sent_auth_ok
+        and correspondence_grounded
+        and str(phase1_verdict).lower() == "safe"
+        and p1_level <= 1
+        and not inv.get("pivot_detected")
+        and not has_thread_pivot_signal
+        and not is_payment_like
+        and not _any_ask("payment", "credentials")
+        and "callback_phishing_candidate" not in sig_codes
+        and not has_reply_redirect
+        and not dmarc_failed
+        and not dkim_failed_unaligned
+        and not brand_mismatch_risk
+        and not ext_pay_link
+        and not pi_cls["has_any_hit"]
+        and not sig.get("rspamd_caught")
+        and not sig.get("hard")
+        and not sig.get("hard_hits")
+        and not eff_rdap_young
+        and not eff_ct_young
+    )
     soft_pi_auth_ok = bool(
         (not dmarc_failed and (auth.get("dkim") == "pass" or auth.get("dmarc") == "pass"))
         or is_local_auth
@@ -4158,7 +4321,10 @@ def verify_evidence_contract(
             yield "sender_auth_unverified"
         if review_trace.guard("reply_redirect_sensitive_ask", reply_redirect_ask):
             yield "reply_redirect_sensitive_ask"
-        if review_trace.guard("off_channel_sensitive_ask", off_channel_ask):
+        if review_trace.guard(
+            "off_channel_sensitive_ask",
+            off_channel_ask and not user_initiated_callback_clearable,
+        ):
             yield "off_channel_sensitive_ask"
         if review_trace.guard("unverified_auth_payment", unauth_payment):
             yield "unverified_auth_payment"
@@ -4168,14 +4334,28 @@ def verify_evidence_contract(
             yield "external_payment_link"
 
     seatbelt_vetoes = flag_investigation.collect_vetoes(_compound_seatbelt_vetoes())
-    if not seatbelt_vetoes and tool_grounded:
+    if has_sensitive_correspondence_ask:
+        c4_grounding_ok = bool(
+            correspondence_grounded
+            and (sent_proof or _two_way_sender_pi)
+            and not has_thread_pivot_signal
+        )
+    elif has_thread_pivot_signal:
+        c4_grounding_ok = bool(correspondence_grounded)
+    else:
+        c4_grounding_ok = bool(tool_grounded)
+
+    if not seatbelt_vetoes and c4_grounding_ok:
         routes["grounded_ai"] = "success"
         trace.check("lowering_proof", "triggered", "grounded_ai_clear")
+        c4_refs = ["contract:grounded_ai_clear"]
+        if user_initiated_callback_clearable:
+            c4_refs.append("contract:user_initiated_callback_clear")
         return decision_result(
             "soft_clear",
             0,
             "grounded_ai_clear",
-            evidence_refs + ["contract:grounded_ai_clear"],
+            evidence_refs + c4_refs,
         )
 
     routes["grounded_ai"] = "evaluated" if seatbelt_vetoes else "unavailable"
@@ -5296,17 +5476,44 @@ def run_investigation(
     tool_attempt = 0
     json_retries = 0
     grounding_nudge_used = False
+    attempted_tools: set[str] = set()
     next_call_cfg: config.LlmCfg | None = None
-    _nudge_grounding_tools = frozenset({
-        "get_thread_history",
-        "get_sender_history",
-        "get_org_peer_history",
-        "search_mailbox_body",
-        "get_baselines_and_payments",
-        "get_passive_domain_intel",
-        "verify_sender_website_iban",
-        "query_web_entity",
-    })
+    _nudge_det_codes = {
+        str(c).strip().lower()
+        for c in (
+            (eff_pre_model.get("signal_codes") if isinstance(eff_pre_model, dict) else None)
+            or round_handoff.filter_deterministic_signal_codes((signals or {}).get("signal_codes") or ())
+        )
+        if c
+    }
+    _nudge_sender_raw = str(
+        (facts or {}).get("registrable_domain")
+        or (facts or {}).get("from_domain")
+        or ""
+    ).strip().lower()
+    _nudge_sender_reg = (
+        public_suffix.registrable_domain(_nudge_sender_raw, require_known_suffix=True)
+        or _normalize_domain(_nudge_sender_raw)
+    )
+    _nudge_needs_domain_intel_sig = bool(
+        _nudge_sender_reg
+        and (_nudge_det_codes & {"lookalike_domain_soft", "personal_domain_lookalike", "opaque_click_wrapper"})
+    )
+    _nudge_pre_pivot = (
+        eff_pre_model.get("thread_pivot")
+        if isinstance(eff_pre_model, dict) and isinstance(eff_pre_model.get("thread_pivot"), dict)
+        else {}
+    )
+    _nudge_det_pivot_context = bool(
+        (_nudge_det_codes & {
+            "thread_channel_shift", "thread_participant_shift", "thread_dormant_revival",
+            "thread_cc_drop", "thread_partial_cc_drop", "thread_previously_flagged",
+        })
+        or any(
+            _nudge_pre_pivot.get(k) is True
+            for k in ("thread_channel_shift", "participant_shift", "dormant_revival", "cc_drop", "partial_cc_drop")
+        )
+    )
     for _step in range(eff_max_steps):
         parsed, err = _call_model(next_call_cfg)
         next_call_cfg = None
@@ -5334,13 +5541,12 @@ def run_investigation(
             break
 
         if parsed["action"] == "final":
-            # Wave 2B: when a first-turn `safe` answer lacks required evidence and at least two
-            # steps remain (one for tool call + one to finalize), allow one neutral reminder
-            # naming the missing deterministic check. Never grants clearance on its own.
+            # When a provisional `safe` answer lacks required deterministic evidence and at least two
+            # steps remain (one for tool call + one to finalize), allow at most one neutral reminder
+            # at any step naming the missing check. Never leaks Stage-1 opinion and never nudges risk verdicts.
             remaining_after = eff_max_steps - (_step + 1)
             if (
-                _step == 0
-                and not grounding_nudge_used
+                not grounding_nudge_used
                 and parsed.get("verdict") == "safe"
                 and remaining_after >= 2
                 and time.monotonic() < deadline
@@ -5351,21 +5557,70 @@ def run_investigation(
                     and cur_cov.get("complete") is not True
                     and not eff_det_trunc
                 )
+                outcomes_now = belt.evidence.get("tool_outcomes") or ()
+                called_now = attempted_tools | {
+                    str(t).strip() for t in (belt.evidence.get("tools_called") or ()) if t
+                }
                 has_grounding = any(
                     isinstance(o, dict)
-                    and str(o.get("tool") or "").strip() in _nudge_grounding_tools
+                    and str(o.get("tool") or "").strip() in _ALL_GROUNDING_TOOLS
                     and str(o.get("status") or "").strip() in ("observed", "corroborated")
-                    for o in (belt.evidence.get("tool_outcomes") or ())
+                    for o in outcomes_now
                 )
-                if needs_tail or not has_grounding:
+                any_grounding_tried = bool(called_now & _ALL_GROUNDING_TOOLS)
+                has_corr_grounding = any(
+                    isinstance(o, dict)
+                    and str(o.get("tool") or "").strip() in _CORRESPONDENCE_GROUNDING_TOOLS
+                    and str(o.get("status") or "").strip() in ("observed", "corroborated")
+                    for o in outcomes_now
+                )
+                any_corr_tried = bool(called_now & _CORRESPONDENCE_GROUNDING_TOOLS)
+                parsed_asks = parsed.get("asks_for") if isinstance(parsed.get("asks_for"), dict) else {}
+                wants_corr_cat = bool(
+                    _nudge_det_pivot_context
+                    or parsed_asks.get("personal_data") is True
+                    or parsed_asks.get("off_channel") is True
+                )
+                needs_corr_grounding = bool(
+                    wants_corr_cat
+                    and (not has_corr_grounding if _step == 0 else not any_corr_tried)
+                )
+                needs_generic_grounding = bool(
+                    not has_grounding if _step == 0 else not any_grounding_tried
+                )
+                has_domain_intel = bool(
+                    _nudge_sender_reg and _aged_domain_entry(belt.evidence, _nudge_sender_reg) is not None
+                )
+                needs_domain_intel = bool(
+                    _nudge_needs_domain_intel_sig
+                    and not has_domain_intel
+                    and "get_passive_domain_intel" not in called_now
+                )
+                if needs_tail or needs_domain_intel or needs_corr_grounding or needs_generic_grounding:
                     grounding_nudge_used = True
                     missing_parts: list[str] = []
                     if needs_tail:
+                        cur_next_off = (
+                            cur_cov.get("next_offset")
+                            if isinstance(cur_cov, dict) and cur_cov.get("next_offset") is not None
+                            else (init_body_cov.get("next_offset") or 0)
+                        )
                         missing_parts.append(
                             "an unread body tail remains (call read_email_body_segment starting at "
-                            f"{init_body_cov.get('next_offset') or 0})"
+                            f"{cur_next_off})"
                         )
-                    if not has_grounding:
+                    if needs_domain_intel:
+                        missing_parts.append(
+                            f"passive domain intelligence has not been checked for {_nudge_sender_reg} "
+                            "(call get_passive_domain_intel on the sender's registrable_domain)"
+                        )
+                    if needs_corr_grounding:
+                        missing_parts.append(
+                            "no correspondence/mailbox history tool has produced observed evidence yet "
+                            "(call get_thread_history, get_sender_history, get_org_peer_history, "
+                            "search_mailbox_body, or get_baselines_and_payments)"
+                        )
+                    elif needs_generic_grounding:
                         missing_parts.append(
                             "no independent read-only grounding tool has produced observed evidence yet "
                             "(such as get_sender_history, get_thread_history, get_baselines_and_payments, "
@@ -5397,6 +5652,7 @@ def run_investigation(
         # Tool call step
         tool_name = parsed["tool"]
         tool_args = parsed["args"]
+        attempted_tools.add(str(tool_name or "").strip())
         tool_attempt += 1
         with telemetry.span("investigator_tool") as step:
             try:
@@ -5519,6 +5775,7 @@ def run_investigation(
             iban_website_proof=eff_iban_proof,
             mailbox_profile=eff_mailbox_profile,
             identity_ctx=identity_ctx,
+            thread_pivot=thread_pivot,
             required_investigation=bool(required_investigation),
             require_tool_grounding=True,
             phase1_action=str(getattr(decision, "action", "") or ""),
