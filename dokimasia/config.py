@@ -65,6 +65,7 @@ class DeliveryCfg:
 DEFAULT_LLM_MAX_BODY_CHARS = 24000
 DEFAULT_INVESTIGATOR_MAX_BODY_CHARS = 48000
 MAX_CONFIGURED_BODY_CHARS = 131_072
+MAX_INVESTIGATOR_CONCURRENCY = 4
 
 
 @dataclasses.dataclass(frozen=True)
@@ -103,7 +104,8 @@ class InvestigatorLlmCfg:
     configured, Round 2 preserves it unless `[investigator_llm].max_body_chars` overrides it.
     Explicit `max_tokens = 0` means unlimited (omit cap), and explicit `temperature = "omit"`
     sets `temperature_omit = True` so `[investigator_llm]` can omit `temperature` even when
-    `[llm]` specifies a numeric value.
+    `[llm]` specifies a numeric value. `concurrency` controls how many read-only Stage-2 worker
+    threads run per mailbox (default 1, valid range 1..4).
     """
 
     base_url: str = ""
@@ -118,6 +120,7 @@ class InvestigatorLlmCfg:
     temperature: float | None = None
     temperature_omit: bool = False
     api_format: str = ""
+    concurrency: int = 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1016,6 +1019,15 @@ def _investigator_llm(raw: object) -> InvestigatorLlmCfg:
         temperature, temperature_omit = _parse_temperature(
             raw["temperature"], "investigator_llm"
         )
+    concurrency = raw.get("concurrency", InvestigatorLlmCfg.concurrency)
+    if (
+        type(concurrency) is not int
+        or concurrency < 1
+        or concurrency > MAX_INVESTIGATOR_CONCURRENCY
+    ):
+        raise ValueError(
+            f"[investigator_llm].concurrency must be an integer between 1 and {MAX_INVESTIGATOR_CONCURRENCY}"
+        )
     return InvestigatorLlmCfg(
         base_url=str(raw.get("base_url", "")).strip(),
         model=str(raw.get("model", "")).strip(),
@@ -1029,6 +1041,7 @@ def _investigator_llm(raw: object) -> InvestigatorLlmCfg:
         temperature=temperature,
         temperature_omit=temperature_omit,
         api_format=api_format,
+        concurrency=concurrency,
     )
 
 

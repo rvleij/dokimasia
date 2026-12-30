@@ -64,6 +64,7 @@ max_tokens = 2000
 # temperature = "omit"
 # max_steps = 8          # capped at 10 steps
 # wall_clock_s = 300.0   # worker lease and stale-hold timers automatically align above wall_clock_s
+# concurrency = 1        # per-mailbox Stage-2 worker threads (default 1, range 1..4; raise only if your provider allows more concurrent sessions)
 
 # Optional mailbox role context and policy preset.
 # Gives the AI accurate background about what normal mail looks like for this mailbox without

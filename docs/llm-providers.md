@@ -78,6 +78,7 @@ reasoning_effort = "high"              # "low" | "medium" | "high"
 temperature = "omit"                   # omit for reasoning endpoints that reject temperature
 max_steps = 8                          # up to 10
 wall_clock_s = 300.0                   # job leases scale automatically above wall_clock_s
+# concurrency = 1                      # per-mailbox Stage-2 workers (1..4; default 1 — each mailbox runs in parallel)
 ```
 
 ### Example B — OpenAI Direct
@@ -152,6 +153,7 @@ temperature = 0.0
 # max_tokens = 0
 # max_steps = 6
 # wall_clock_s = 300.0
+# concurrency = 1
 ```
 
 ---
@@ -162,8 +164,9 @@ temperature = 0.0
 2. **Keep `[llm]` fast and non-reasoning:** Hybrid models like `deepseek-v4.1-flash-1214` default to `high` thinking if `reasoning_effort` is omitted — set `reasoning_effort = "none"` or `"low"` explicitly in `[llm]`.
 3. **Use `max_tokens = 0` and `temperature = "omit"` in `[investigator_llm]`:** Hidden thinking tokens count toward `max_tokens` and can truncate JSON (`finish_reason = "length"` / `stop_reason = "max_tokens"`). Start `reasoning_effort` at `"medium"` or `"high"` (`"max"`/`"xhigh"` can time out or fail on some proxies). On Anthropic endpoints, `reasoning_effort` (`"low"`..`"max"`, `"minimal"` -> `"low"`) enables `thinking: {"type": "adaptive"}` + `output_config.effort` and automatically omits `temperature`; `"none"` sends `thinking: {"type": "disabled"}`.
 4. **Cross-family diversity & low hallucination matter most:** The Investigator runs a sequential one-JSON-object-per-turn loop and can clear soft warnings in the portal — pick low-hallucination models over pure coding-benchmark rank.
-5. **Prompt caching & local sizing:** Providers with prefix caching (OpenAI automatic caching and Anthropic ephemeral system-prompt caching built into Dokimasia) cut input cost significantly. For local models, **8B–14B (Q4_K_M+)** is the practical floor for `[llm]` (especially for `nl`/`de` accuracy), and **24B–32B+** for `[investigator_llm]`. Test new models in `mode = "dark"` for 24–48 hours first.
-6. **Why not classification-only models?** They cannot output structured explanations, claimed orgs, or parsed invoice fields, nor drive multi-step tool calls.
+5. **Per-mailbox Stage-2 concurrency (`[investigator_llm].concurrency`):** Defaults to **`1`** read-only Investigator thread per mailbox (so a 3-mailbox deployment naturally runs up to 3 Stage-2 investigations in parallel across mailboxes). Operators with higher upstream inference session limits can raise `concurrency` up to `4` per mailbox; all IMAP mutations remain single-writer through `investigator_outbox`.
+6. **Prompt caching & local sizing:** Providers with prefix caching (OpenAI automatic caching and Anthropic ephemeral system-prompt caching built into Dokimasia) cut input cost significantly. For local models, **8B–14B (Q4_K_M+)** is the practical floor for `[llm]` (especially for `nl`/`de` accuracy), and **24B–32B+** for `[investigator_llm]`. Test new models in `mode = "dark"` for 24–48 hours first.
+7. **Why not classification-only models?** They cannot output structured explanations, claimed orgs, or parsed invoice fields, nor drive multi-step tool calls.
 
 ---
 
@@ -194,4 +197,4 @@ Dokimasia enforces a 2 MiB HTTP response limit, 262,144-char answer limit, and s
 - **Truncated JSON (`max_tokens`):** Set `max_tokens = 0` in `[investigator_llm]` or use a non-reasoning model in `[llm]`.
 - **HTTP `400` on `temperature`:** Set `temperature = "omit"` (auto-omitted when unset on Anthropic endpoints).
 - **Local Ollama fails (`OLLAMA_API_KEY not found` or `egress failure`):** Set `OLLAMA_API_KEY=ollama` in `.env`, use a routable LAN IP/service hostname (not `127.0.0.1`), run `python3 -m dokimasia.service_env`, and recreate `egress-proxy dokimasia ops`.
-- **Investigation timeouts:** Lower `reasoning_effort` to `"medium"` or raise `timeout` and `wall_clock_s`.
+- **Investigation timeouts:** Lower `reasoning_effort` to `"medium"` or raise `timeout` and `wall_clock_s`. Queued Stage-2 jobs waiting behind an active worker are not expired by queue wait time alone; raise `[investigator_llm].concurrency` (up to `4`) only if your upstream provider supports additional parallel sessions per mailbox.

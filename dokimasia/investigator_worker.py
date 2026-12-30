@@ -1,11 +1,12 @@
 """Phase 2 (WS2D): Async Investigator Worker & Single-Writer Outbox Drainer.
 
 Safety & isolation invariants:
-- Per-mailbox background worker thread (`InvestigatorThread`) inside each mailbox
-  daemon: preserves strict 1-mailbox-per-process credential isolation with zero
-  `deploy/compose.yaml` changes.
-- Worker thread opens its OWN dedicated read-only IMAP session (`EXAMINE` +
-  `BODY.PEEK[]` ONLY — never calls any IMAP write/flag/move/expunge method,
+- Per-mailbox read-only background worker thread(s) (`InvestigatorThread`,
+  default 1, configurable via `[investigator_llm].concurrency` up to 4) inside
+  each mailbox daemon: preserves strict 1-mailbox-per-process credential
+  isolation with zero `deploy/compose.yaml` changes.
+- Each worker thread opens its OWN dedicated read-only IMAP session (`EXAMINE`
+  + `BODY.PEEK[]` ONLY — never calls any IMAP write/flag/move/expunge method,
   never sets `\\Seen`).
 - Single-writer IMAP & alert mutation boundary: ALL flag/move mutations and
   delayed Decision Cards go through `dokimasia.investigator_outbox`, drained
@@ -17,9 +18,10 @@ Safety & isolation invariants:
   * Never auto-routes to `Junk` / `Spam` / `Trash`.
   * Verified `UID COPY` -> Message-ID readback -> single-UID `UID EXPUNGE` into
     `AI Reviewed` only when `mode == 'move'` and message is unread & unflagged.
-- Fail-closed alert guarantee: if a `hold_alert=true` job fails, exhausts
-  attempts, or stalls past `STALE_HELD_SECONDS`, a `fallback_alert` is
-  automatically queued so a Phase-1 warning can never be silently dropped.
+- Fail-closed alert guarantee: if a `hold_alert=true` or required job fails,
+  exhausts attempts, or the mailbox worker genuinely stalls (no active valid
+  lease and no recent progress) past `STALE_HELD_SECONDS`, a `fallback_alert`
+  is automatically queued so a Phase-1 warning can never be silently dropped.
 """
 from __future__ import annotations
 
@@ -39,6 +41,7 @@ from psycopg2.extras import Json, RealDictCursor
 from . import actions, attachment_channel, bills, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, round_handoff, telemetry
 from . import investigation_evidence as evidence
 from .classify import Verdict
+from .config import MAX_INVESTIGATOR_CONCURRENCY
 from .imap_client import Mailbox
 from .store import Store
 
@@ -82,6 +85,9 @@ DEFAULT_LEASE_SECONDS = 600
 DEFAULT_MAX_ATTEMPTS = 2
 DEFAULT_POLL_INTERVAL = 10.0
 STALE_HELD_SECONDS = 900
+CATCHUP_STALE_HELD_MIN_SECONDS = 3600
+DEFAULT_CATCHUP_QUEUE_WATERMARK = 8
+MAX_WORKER_CONCURRENCY = MAX_INVESTIGATOR_CONCURRENCY
 FORBIDDEN_TARGETS = frozenset({"junk", "spam", "trash", "deleted", "deleted items", "prullenbak"})
 
 
@@ -101,6 +107,20 @@ def effective_lease_seconds(cfg) -> int:
 def effective_stale_held_seconds(cfg) -> int:
     """Floor stale-hold fail-closed backstop above effective_lease_seconds + 180s."""
     return max(STALE_HELD_SECONDS, effective_lease_seconds(cfg) + 180)
+
+
+def effective_concurrency(cfg) -> int:
+    """Resolve bounded per-mailbox Stage-2 worker concurrency (default 1, max 4)."""
+    inv_cfg = getattr(cfg, "investigator_llm", None)
+    raw = getattr(inv_cfg, "concurrency", 1)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 1
+    return max(1, min(MAX_WORKER_CONCURRENCY, raw))
+
+
+def catchup_queue_watermark(cfg) -> int:
+    """Pause historical catch-up slices once pending Stage-2 jobs reach this per-mailbox depth."""
+    return max(DEFAULT_CATCHUP_QUEUE_WATERMARK, effective_concurrency(cfg) * 4)
 
 
 @dataclass
@@ -660,6 +680,28 @@ def has_pending_work(store, mailbox: str) -> bool:
         return False
 
 
+def pending_job_count(store, mailbox: str) -> int:
+    """Return the count of queued/running Stage-2 investigator jobs for this mailbox."""
+    db = getattr(store, "db", None)
+    if db is None or not getattr(store, "dsn", None) or not mailbox:
+        return 0
+    mb = mailbox.strip().lower()
+    try:
+        with db.cursor() as cur:
+            cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
+            if not _first_col(cur.fetchone()):
+                return 0
+            cur.execute(
+                """SELECT count(*)::int FROM dokimasia.investigator_job
+                WHERE mailbox = %s AND status IN ('queued', 'running')""",
+                (mb,),
+            )
+            val = _first_col(cur.fetchone())
+            return int(val or 0)
+    except Exception:
+        return 0
+
+
 def enqueue_job(
     store,
     *,
@@ -1016,12 +1058,29 @@ def recover_expired_leases(db, mailbox: str, *, max_attempts: int = DEFAULT_MAX_
 
 
 def expire_stale_held_jobs(
-    store, mailbox: str, *, max_age_s: int = STALE_HELD_SECONDS
+    store,
+    mailbox: str,
+    *,
+    max_age_s: int = STALE_HELD_SECONDS,
+    catchup_max_age_s: int | None = None,
 ) -> int:
-    """Fail-closed backstop: if a hold_alert job sits uncompleted past max_age_s, emit fallback_alert."""
+    """Fail-closed backstop: expire held/required jobs only when the mailbox worker is actually stalled.
+
+    Healthy backlogs (an active running lease with ``lease_until > now()`` or recent job
+    completion/failure progress) must never be expired due to queue wait time, and actively
+    running jobs with valid leases are never expired mid-flight. Historical catch-up jobs use a
+    longer true-stall window (``catchup_max_age_s``, default ``max(4 * max_age_s, 3600)``).
+    """
     db = getattr(store, "db", None)
     if db is None or not getattr(store, "dsn", None) or not mailbox:
         return 0
+    mb = mailbox.strip().lower()
+    live_age_s = max(1, int(max_age_s))
+    catchup_age_s = (
+        max(live_age_s, int(catchup_max_age_s))
+        if catchup_max_age_s is not None
+        else max(live_age_s * 4, CATCHUP_STALE_HELD_MIN_SECONDS)
+    )
     expired_n = 0
     try:
         with _pg_tx(db), db.cursor(cursor_factory=RealDictCursor) as cur:
@@ -1029,15 +1088,66 @@ def expire_stale_held_jobs(
             if not cur.fetchone()["ok"]:
                 return 0
             cur.execute(
-                """UPDATE dokimasia.investigator_job
+                """SELECT EXISTS (
+                    SELECT 1 FROM dokimasia.investigator_job
+                    WHERE mailbox = %s
+                      AND status IN ('queued', 'running')
+                      AND (hold_alert = true OR COALESCE(payload->>'required_investigation', 'false') = 'true')
+                ) AS has_candidates""",
+                (mb,),
+            )
+            if not cur.fetchone()["has_candidates"]:
+                return 0
+            cur.execute(
+                """WITH liveness AS (
+                    SELECT
+                        EXISTS (
+                            SELECT 1 FROM dokimasia.investigator_job
+                            WHERE mailbox = %s
+                              AND status = 'running'
+                              AND lease_until IS NOT NULL
+                              AND lease_until > now()
+                        ) AS has_active_lease,
+                        EXISTS (
+                            SELECT 1 FROM dokimasia.investigator_job
+                            WHERE mailbox = %s
+                              AND status IN ('completed', 'failed')
+                              AND finished_at IS NOT NULL
+                              AND finished_at > now() - (%s || ' seconds')::interval
+                        ) AS recent_live_progress,
+                        EXISTS (
+                            SELECT 1 FROM dokimasia.investigator_job
+                            WHERE mailbox = %s
+                              AND status IN ('completed', 'failed')
+                              AND finished_at IS NOT NULL
+                              AND finished_at > now() - (%s || ' seconds')::interval
+                        ) AS recent_catchup_progress
+                )
+                UPDATE dokimasia.investigator_job j
                 SET status = 'expired', lease_until = NULL,
                     error_detail = 'stale_hold_timeout', finished_at = now()
-                WHERE mailbox = %s
-                  AND (hold_alert = true OR COALESCE(payload->>'required_investigation', 'false') = 'true')
-                  AND status IN ('queued', 'running')
-                  AND created_at < now() - (%s || ' seconds')::interval
-                RETURNING *""",
-                (mailbox.strip().lower(), int(max_age_s)),
+                FROM liveness l
+                WHERE j.mailbox = %s
+                  AND NOT l.has_active_lease
+                  AND (j.hold_alert = true OR COALESCE(j.payload->>'required_investigation', 'false') = 'true')
+                  AND (
+                      j.status = 'queued'
+                      OR (j.status = 'running' AND (j.lease_until IS NULL OR j.lease_until <= now()))
+                  )
+                  AND (
+                      (
+                          COALESCE(j.payload->>'catchup', 'false') <> 'true'
+                          AND NOT l.recent_live_progress
+                          AND j.created_at < now() - (%s || ' seconds')::interval
+                      )
+                      OR (
+                          COALESCE(j.payload->>'catchup', 'false') = 'true'
+                          AND NOT l.recent_catchup_progress
+                          AND j.created_at < now() - (%s || ' seconds')::interval
+                      )
+                  )
+                RETURNING j.*""",
+                (mb, mb, live_age_s, mb, catchup_age_s, mb, live_age_s, catchup_age_s),
             )
             expired = cur.fetchall()
             for job in expired:
@@ -1050,10 +1160,37 @@ def expire_stale_held_jobs(
     return expired_n
 
 
+def _release_unstarted_claim(db, job_id: int, claimed_attempt: int) -> bool:
+    """Release a freshly claimed job back to queued when IMAP connect fails before execution starts.
+
+    Prevents failing worker threads from stranding Priority-0 jobs under phantom active leases
+    that would block sibling workers and mask fail-closed stale-hold expiration.
+    """
+    try:
+        with _pg_tx(db), db.cursor() as cur:
+            cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
+            if _first_col(cur.fetchone()) is not True:
+                return False
+            cur.execute(
+                """UPDATE dokimasia.investigator_job
+                SET status = 'queued',
+                    attempts = GREATEST(0, attempts - 1),
+                    lease_until = NULL
+                WHERE job_id = %s
+                  AND status = 'running'
+                  AND attempts = %s""",
+                (int(job_id), int(claimed_attempt)),
+            )
+            return cur.rowcount == 1
+    except Exception as exc:
+        log.warning("failed to release unstarted investigator claim #%s (%s)", job_id, type(exc).__name__)
+        return False
+
+
 def claim_next_job(
     db, mailbox: str, *, lease_seconds: int = DEFAULT_LEASE_SECONDS, max_attempts: int = DEFAULT_MAX_ATTEMPTS
 ) -> dict | None:
-    """Atomically claim one queued investigation job using a single CTE (safe under autocommit)."""
+    """Atomically claim one queued investigation job using priority-ordered FOR UPDATE SKIP LOCKED."""
     recover_expired_leases(db, mailbox, max_attempts=max_attempts)
     with db, db.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
@@ -1064,7 +1201,22 @@ def claim_next_job(
                 SELECT job_id
                 FROM dokimasia.investigator_job
                 WHERE mailbox = %s AND status = 'queued' AND attempts < %s
-                ORDER BY created_at ASC, job_id ASC
+                ORDER BY
+                    CASE
+                        WHEN 'human_requested' = ANY(gate_reasons)
+                             OR (
+                                 COALESCE(payload->>'catchup', 'false') <> 'true'
+                                 AND (hold_alert = true OR COALESCE(payload->>'required_investigation', 'false') = 'true')
+                             )
+                            THEN 0
+                        WHEN COALESCE(payload->>'catchup', 'false') <> 'true'
+                            THEN 1
+                        WHEN hold_alert = true OR COALESCE(payload->>'required_investigation', 'false') = 'true'
+                            THEN 2
+                        ELSE 3
+                    END ASC,
+                    created_at ASC,
+                    job_id ASC
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
             )
@@ -2623,6 +2775,36 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
         return {"job_id": job_id, "status": "failed", "error": err_name}
 
 
+class _WakeBroadcaster:
+    """Broadcasts wake signals to one or more per-worker ``threading.Event`` objects."""
+
+    def __init__(self, events: list[threading.Event]) -> None:
+        self._events = tuple(events)
+
+    def set(self) -> None:
+        for ev in self._events:
+            ev.set()
+
+    def clear(self) -> None:
+        for ev in self._events:
+            ev.clear()
+
+    def is_set(self) -> bool:
+        return any(ev.is_set() for ev in self._events)
+
+
+class _StopEvent(threading.Event):
+    """Stop event that wakes all sleeping Investigator worker threads immediately."""
+
+    def __init__(self, wake: _WakeBroadcaster) -> None:
+        super().__init__()
+        self._wake = wake
+
+    def set(self) -> None:
+        super().set()
+        self._wake.set()
+
+
 class InvestigatorThread(threading.Thread):
     """Per-mailbox read-only background worker running inside the mailbox daemon."""
 
@@ -2635,8 +2817,11 @@ class InvestigatorThread(threading.Thread):
         wake_event: threading.Event,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
         full_body_search: bool = True,
+        worker_index: int | None = None,
     ) -> None:
-        super().__init__(name=f"investigator-{cfg.imap.mailbox}", daemon=True)
+        mb = cfg.imap.mailbox
+        name = f"investigator-{mb}" if worker_index is None else f"investigator-{mb}-{int(worker_index)}"
+        super().__init__(name=name, daemon=True)
         self.cfg = cfg
         self.dsn = dsn
         self.stop_event = stop_event
@@ -2663,14 +2848,28 @@ class InvestigatorThread(threading.Thread):
                     self.wake_event.clear()
                     backoff = 5.0
                     continue
-                if box is None or not box.alive():
-                    box = Mailbox(
-                        self.cfg.imap.host,
-                        self.cfg.imap.port,
-                        self.cfg.imap.mailbox,
-                        self.cfg.imap.password,
+                try:
+                    if box is not None and not box.alive():
+                        try:
+                            box.close()
+                        except Exception:
+                            pass
+                        box = None
+                    if box is None:
+                        box = Mailbox(
+                            self.cfg.imap.host,
+                            self.cfg.imap.port,
+                            self.cfg.imap.mailbox,
+                            self.cfg.imap.password,
+                        )
+                        box.connect()
+                except Exception:
+                    _release_unstarted_claim(
+                        store.db,
+                        int(job["job_id"]),
+                        int(job.get("attempts") or 1),
                     )
-                    box.connect()
+                    raise
                 process_one_job(
                     store.db,
                     self.cfg,
@@ -2714,23 +2913,37 @@ def start_worker(
     *,
     poll_interval: float = DEFAULT_POLL_INTERVAL,
     full_body_search: bool = True,
-) -> tuple[threading.Event, threading.Event, InvestigatorThread] | None:
-    """Start the per-mailbox read-only Investigator background thread."""
+    concurrency: int | None = None,
+) -> tuple[threading.Event, _WakeBroadcaster, list[InvestigatorThread]] | None:
+    """Start per-mailbox read-only Investigator background thread(s) (default 1, configurable up to 4)."""
     if not dsn:
         return None
-    stop_event = threading.Event()
-    wake_event = threading.Event()
-    thread = InvestigatorThread(
-        cfg,
-        dsn,
-        stop_event=stop_event,
-        wake_event=wake_event,
-        poll_interval=poll_interval,
-        full_body_search=full_body_search,
+    if concurrency is None:
+        n_workers = effective_concurrency(cfg)
+    else:
+        n_workers = max(1, min(MAX_WORKER_CONCURRENCY, int(concurrency)))
+    worker_wakes = [threading.Event() for _ in range(n_workers)]
+    wake = _WakeBroadcaster(worker_wakes)
+    stop_event = _StopEvent(wake)
+    threads: list[InvestigatorThread] = []
+    for idx, w_ev in enumerate(worker_wakes, start=1):
+        thread = InvestigatorThread(
+            cfg,
+            dsn,
+            stop_event=stop_event,
+            wake_event=w_ev,
+            poll_interval=poll_interval,
+            full_body_search=full_body_search,
+            worker_index=None if n_workers == 1 else idx,
+        )
+        thread.start()
+        threads.append(thread)
+    log.info(
+        "investigator worker started: mailbox=%s concurrency=%d",
+        getattr(getattr(cfg, "imap", None), "mailbox", ""),
+        n_workers,
     )
-    thread.start()
-    log.info("investigator worker started: mailbox=%s", getattr(getattr(cfg, "imap", None), "mailbox", ""))
-    return stop_event, wake_event, thread
+    return stop_event, wake, threads
 
 
 # --- Single-Writer CONDSTORE Outbox Drainer ----------------------------------

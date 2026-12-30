@@ -2795,7 +2795,7 @@ def run_forever(cfg: Config) -> int:
             cfg, getattr(store, 'dsn', None), full_body_search=_imap_full_body_enabled(),
         )
         if started is not None:
-            inv_stop, inv_wake, _inv_thread = started
+            inv_stop, inv_wake, _inv_threads = started
     vt_stop = vt_wake = None
     if cfg.actions.mode != "dark" and isinstance(store, Store):
         vt_started = virustotal.start_deferred_worker(cfg, getattr(store, 'dsn', None))
@@ -2815,6 +2815,8 @@ def run_forever(cfg: Config) -> int:
     last_error_at = 0.0
     live_uid_errors: dict[tuple[int | None, int], tuple[str, int]] = {}
     catchup_uid_errors: dict[tuple[int, int], tuple[str, int]] = {}
+    was_catchup_backpressured = False
+    inv_queue_watermark = investigator_worker.catchup_queue_watermark(cfg)
     health = pathlib.Path(cfg.db.health_path or (cfg.imap.db_path + ".health"))
     if health.is_file():
         try:
@@ -2885,9 +2887,14 @@ def run_forever(cfg: Config) -> int:
                            investigator_wake=inv_wake, uid_errors=live_uid_errors, uv=uv)
             if vt_wake is not None and uids:
                 vt_wake.set()
+            catchup_backpressured = False
             if isinstance(store, Store):
                 catchup.process_pending_command(store, cfg, box, uv=uv)
                 if not has_live_backlog and not stop["flag"]:
+                    catchup_bp_fn = (
+                        (lambda: investigator_worker.pending_job_count(store, cfg.imap.mailbox) >= inv_queue_watermark)
+                        if inv_wake is not None else None
+                    )
                     catchup_res = catchup.run_catchup_slice(
                         store, cfg, box, uv=uv,
                         judge_uid_fn=lambda c_uid, *, apply_actions, suppress_push: process_uid(
@@ -2902,7 +2909,15 @@ def run_forever(cfg: Config) -> int:
                             cfg, store, c_uid, exc, attempts=attempts, suppress_push=suppress_push,
                             uidvalidity=uv, catchup=True,
                         ),
+                        backpressure_fn=catchup_bp_fn,
                     )
+                    catchup_backpressured = bool(catchup_res.get("status") == "backpressure")
+                    if catchup_backpressured and not was_catchup_backpressured:
+                        log.info(
+                            "catchup yielding for Stage-2 queue backpressure (watermark=%d)",
+                            inv_queue_watermark,
+                        )
+                    was_catchup_backpressured = catchup_backpressured
                     if catchup_res.get("processed") or catchup_res.get("skipped"):
                         if vt_wake is not None and catchup_res.get("processed"):
                             vt_wake.set()
@@ -2959,6 +2974,7 @@ def run_forever(cfg: Config) -> int:
                 default_idle=cfg.imap.idle_seconds,
                 has_live_backlog=has_live_backlog,
                 has_inv_work=has_inv_work,
+                catchup_backpressured=catchup_backpressured,
             )
             if skip_idle:
                 time.sleep(0.25)
