@@ -777,22 +777,29 @@ def main():
     args = parser.parse_args()
     if args.compare:
         result = compare(*(json.loads(path.read_text()) for path in args.compare))
-    else:
-        source_root = args.source_root.resolve()
-        if not (source_root / "dokimasia" / "__init__.py").is_file():
-            parser.error("source root must contain the dokimasia package")
-        sys.path.insert(0, str(source_root))
-        result = sensitivity_audit() if args.sensitivity else snapshot()
-    if args.output:
-        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    # Keep case identifiers, fingerprints and per-message decisions out of CI logs.
-    if args.compare:
+        if args.output:
+            args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        # Keep case identifiers, fingerprints and per-message decisions out of CI logs.
         failures = len(result["summary"]["regressions"])
         print(json.dumps({"changed": len(result["changes"]), "regressions": failures}))
         return int(failures > 0)
+    source_root = args.source_root.resolve()
+    if not (source_root / "dokimasia" / "__init__.py").is_file():
+        parser.error("source root must contain the dokimasia package")
+    sys.path.insert(0, str(source_root))
     if args.sensitivity:
-        print(json.dumps(result))
-        return int(not result["passed"])
+        audit = sensitivity_audit()
+        if args.output:
+            args.output.write_text(json.dumps(audit, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        # Keep case identifiers, fingerprints and per-message decisions out of CI logs.
+        failure_count = len(audit["failures"])
+        mode_count = len(audit["modes"])
+        print(json.dumps({"passed": failure_count == 0, "modes": mode_count, "failures": failure_count}))
+        return int(failure_count > 0)
+    result = snapshot()
+    if args.output:
+        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    # Keep case identifiers, fingerprints and per-message decisions out of CI logs.
     print(json.dumps(result["summary"]))
     return 0
 
