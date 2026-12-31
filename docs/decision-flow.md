@@ -44,6 +44,8 @@ flowchart TD
 | `[actions].monitor_folder_moves` | Mailbox TOML (default `true`) | Default-on background folder-move monitor (`profile_behavior`) for all non-dark mailboxes. Watches `Junk`/`Spam`, `Archive`, and Portal-approved **Context + Learning** custom folders (`034`) via read-only `BODY.PEEK` to update relation baselines (`contact.in_junk`, authenticated non-hard `contact.in_n` via owned synthetic copies) and tactic/calibration learning, while running hybrid discovery for optional Portal consent. |
 | `[folders].context_extra` / `context_exclude` | Mailbox TOML + Portal `/leren` | Up to 5 custom IMAP folders merged from TOML and Portal approvals for read-only Stage-2 history and digest-verified refetch (opaque folder roles in prompts; `Trash`/`Junk`/`Drafts` always excluded; Portal Exclude vetoes duplicate TOML extras). |
 | `mark_checked` | `cfg.actions.mark_checked` | Stamps `Dokimasia-Checked` on final clean mail (skipped in `dark` / `card_only` or when writes are paused). Even when `false`, Stage-2 clears remove Dokimasia-owned `level >= 1` warnings and expire the open Decision Card. |
+| `[mailbox_profile].newsletter_payment_reassessment` | Mailbox TOML (`enabled` / `shadow` / `disabled`, default `enabled`) | Allows narrow Round-2 reassessment of promotional newsletters misclassified by Stage 1 as payment requests when deterministic checks confirm clean sender/brand links and zero IBANs, invoices, attachments (`has_any_attachment`, ignoring inline CID logos), or payment-portal demands. Cleared disputed asks (`disputed_asks_cleared`) are filtered from deferred learning. |
+| `[investigator_llm].concurrency` | Mailbox TOML (`1..4`, default `1`) | Read-only Stage-2 worker threads per mailbox (prioritizing human-requested and live mail ahead of catch-up; catch-up yields at `max(8, concurrency * 4)` pending jobs). All IMAP mutations remain single-writer through `investigator_outbox`. |
 
 ---
 
@@ -98,8 +100,8 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Job["Claimed investigator_job (refetch raw message via read-only IMAP; verify delivery digest + snapshot)"] --> Prompt["Build blinded IndependentModelView (round_handoff): deterministic facts, pre-model observations & 48,000-char body WITHOUT Round-1 AI verdict/reasons; expose verify_sender_website_iban ONLY when auth.dmarc == pass"]
-    Prompt --> Loop["Bounded multi-step LLM loop (up to max_steps / wall_clock_s, 11 read-only tools incl. read_email_body_segment, pre-delivery PG baselines, Sent OR TO/CC search, 7-path canonical IBAN proof)"]
+    Job["Claimed investigator_job (priority: human/live > catch-up; refetch raw message via read-only IMAP; verify delivery digest + snapshot)"] --> Prompt["Build blinded IndependentModelView (round_handoff): deterministic facts, neutralized clipped-link labels, pre-model observations & 48,000-char body WITHOUT Round-1 AI verdict/reasons; expose verify_sender_website_iban ONLY when auth.dmarc == pass"]
+    Prompt --> Loop["Bounded multi-step LLM loop (up to max_steps / wall_clock_s, Step-N evidence nudge, 11 read-only tools incl. read_email_body_segment, pre-delivery PG baselines, Sent OR TO/CC search, 7-path canonical IBAN proof)"]
     Loop --> Val{"Valid independent verdict, asks_for & confidence?"}
 
     Val -->|"Error / malformed / timeout"| ErrKeep["keep_human (or fallback_alert if hold_alert=true)"]
@@ -107,8 +109,8 @@ flowchart TD
     Val -->|"verdict != safe or conf < 0.85"| LowKeep["keep_human (low_confidence)"]
     Val -->|"safe and conf >= 0.85"| HardGuards{"Hard Lowering Guards (Python retains authoritative Round-1 floors/vetoes)?"}
 
-    HardGuards -->|"pivot_detected, unresolved_sensitive_ask, inspection_incomplete (unless body_truncated_phase1 achieved full contiguous [0, total_chars) coverage or payment_link_text_clipped reconstructed), elevated_phase1_level (non-model-only), hard_signal_floor, rdap_young, ct_young_with_ask, public_intel_match (exact URL / corroborated host / legacy; soft disposable or single-feed bare/multi-tenant host requires host- or sender-specific grounding), learned_spam_floor, payment_anchor_changed (incl. live PG revocation)"| GuardKeep["keep_human (non-overridable)"]
-    HardGuards -->|"Clear"| Compound["Compute shared_compound_vetoes (dmarc_failed, dkim_failed_unaligned, reply_redirect_sensitive_ask, off_channel_sensitive_ask, external_payment_link, brand_mismatch_risk)"]
+    HardGuards -->|"pivot_detected, unresolved_sensitive_ask, inspection_incomplete (unless body_truncated_phase1 achieved full contiguous [0, total_chars) coverage or payment_link_text_clipped/payment_links_clipped reconstructed <=500 links), elevated_phase1_level (non-model-only), hard_signal_floor, rdap_young, ct_young_with_ask, public_intel_match (exact URL / corroborated host / legacy; soft disposable or single-feed bare/multi-tenant host requires host- or sender-specific grounding), learned_spam_floor, payment_anchor_changed (incl. live PG revocation)"| GuardKeep["keep_human (non-overridable)"]
+    HardGuards -->|"Clear"| Compound["Compute shared_compound_vetoes (dmarc_failed, dkim_failed_unaligned, reply_redirect_sensitive_ask, off_channel_sensitive_ask [clearable only on authenticated user-initiated Sent callback], external_payment_link, brand_mismatch_risk)"]
 
     Compound --> Identity{"impersonation or lookalike signal?"}
     Identity -->|"Yes and blockers present"| ImpKeep["keep_human (impersonation_guard_blocked)"]

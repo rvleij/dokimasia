@@ -40,5 +40,5 @@ Follow [`docs/architecture.md`](docs/architecture.md), [`CONTRIBUTING.md`](CONTR
 - Never push, merge to `dev` or `main`, or deploy without explicit human approval.
 
 ## Release Documentation
-- Write every `docs/releases/vYYYY.M.N.md` (and `vYYYY.M.N.P`) release note from [`docs/releases/TEMPLATE.md`](docs/releases/TEMPLATE.md).
-- Describe changes in **plain, concrete language grouped by functionality**, state the **total PR count** in the opening summary, and place individual PR links only in **Pull Requests Included** at the bottom.
+- Write every `docs/releases/vYYYY.M.N.md` (and `vYYYY.M.N.P`) release note from [`docs/releases/TEMPLATE.md`](docs/releases/TEMPLATE.md) (and the `dokimasia-release-notes` skill), and use that file verbatim as the GitHub Release description.
+- Describe changes in **plain, concrete, friendly language grouped by functionality**, state the **total PR count** in the opening summary, include short indented **`*Example (fictional):*`** sub-bullets using RFC 2606 `.example` domains (never real people, private domains, or live-mail brands) to make user-facing changes immediately clear while showing the safety boundary that still holds, and place individual PR links only in **Pull Requests Included** at the bottom.

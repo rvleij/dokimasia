@@ -15,7 +15,7 @@ docker compose exec -T ops python -c 'import dokimasia; from dokimasia.auto_upda
 
 | Running installation | Next step |
 |---|---|
-| **On `v2026.12.24`+** | Use normal tag checkout + `service_env` + `docker compose pull && docker compose up -d` (or opt-in `auto_update`). |
+| **On `v2026.12.24`+** | Use normal tag checkout + `service_env` (required when adding new keys such as `ANTHROPIC_API_KEY` or custom packs) + `docker compose pull && docker compose run --rm --no-deps migrate && docker compose up -d` (or opt-in `auto_update`; `v2026.12.26` applies idempotent Migration `036` automatically). |
 | **On `v2026.12.20`–`v2026.12.23`** | Standard manual upgrades work normally; hosts on `v2026.12.21.1`–`v2026.12.23` using `auto_update` (`mode = "apply"`) need [one manual cutover to `v2026.12.24.1`](#one-time-manual-cutover-from-v202612211-through-v20261223) across migrations `033`/`034`. |
 | **On `v2026.12.19.1` or `.19.2`** | Follow [Upgrading to `v2026.12.20`](#upgrading-to-v20261220-security-isolation-compose-schema-2-egress-proxy--mailbox-rls) once to move from Schema 1 to Schema 2. |
 | **On `v2026.12.18` or `.19`** | Install the `v2026.12.19.1` bridge first via [Standard Compose recovery](#standard-compose-recovery) (or [Attested bridge](release-playbook.md#install-the-bridge)), then upgrade to `v2026.12.20`+. |
