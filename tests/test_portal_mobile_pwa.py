@@ -169,7 +169,7 @@ class PortalMobileAndPWATests(unittest.TestCase):
             "flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none",
             "font-size:16px",
             ".table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch",
-            "content-visibility:auto;contain-intrinsic-size:auto 72px",
+            "content-visibility:auto;contain-intrinsic-size:auto 4.5rem",
             "contain-intrinsic-size:auto 160px",
         ):
             with self.subTest(snippet=snippet):

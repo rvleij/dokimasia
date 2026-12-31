@@ -1432,6 +1432,8 @@ STRINGS = {
     "portal.stream.newer": "← Newer",
     "portal.stream.older": "Older →",
     "portal.stream.pager_aria": "Pagination",
+    "portal.list.showing": "Showing {start}–{end}",
+    "portal.list.show_more": "Show more (up to {n})",
 
     "portal.detail.title": "Mail details",
     "portal.detail.confidence": " ({pct}% confidence)",

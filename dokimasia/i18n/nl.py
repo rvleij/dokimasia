@@ -1432,6 +1432,8 @@ STRINGS = {
     "portal.stream.newer": "← Nieuwer",
     "portal.stream.older": "Ouder →",
     "portal.stream.pager_aria": "Paginering",
+    "portal.list.showing": "Toont {start}–{end}",
+    "portal.list.show_more": "Meer tonen (tot {n})",
 
     "portal.detail.title": "Maildetails",
     "portal.detail.confidence": " ({pct}% zekerheid)",
