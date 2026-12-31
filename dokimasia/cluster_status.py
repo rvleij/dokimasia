@@ -566,6 +566,7 @@ def _database_status(conn, allowed_labels) -> tuple[dict, list[dict]]:
 
         stream_by_mb: dict[str, dict] = {}
         if scope:
+            scope = list(dict.fromkeys(scope))
             cutoff = int(time.time()) - 86400
             has_light_rows = _safe_query(
                 cur, "SELECT to_regclass('portal_mail_stream_light') IS NOT NULL AS ok"

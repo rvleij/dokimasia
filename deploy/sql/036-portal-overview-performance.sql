@@ -1,13 +1,15 @@
 -- Migration 036: Portal overview, Mail Stream, Statistics, Learning & Status query performance.
 --
--- Adds targeted composite/partial btree indexes for high-volume mailboxes and introduces
--- four narrow SECURITY BARRIER views so summary/count/pagination queries stop paying for
--- lateral `decision` joins, `mail` joins, and full-row JSONB parsing on every row.
+-- Adds targeted composite/partial btree indexes for high-volume mailboxes, recreates
+-- `flag_dashboard` with an index-friendly pre-filter, and introduces four narrow views
+-- (three SECURITY BARRIER + one flattened `portal_mail_stream_light`) so summary, count,
+-- and pagination queries avoid lateral `decision` joins, `mail` joins, and JSONB parsing.
 --
 -- Least-privilege boundaries:
 --   * `dokimasia_cards` (Portal): SELECT on `flag_dashboard` and the four new views only.
 --   * `dokimasia_backup`: SELECT on the four new views (matching existing portal view grants).
---   * `dokimasia_worker`, `dokimasia_ops`, `dokimasia_monitor`, and PUBLIC: ZERO privileges.
+--   * `PUBLIC`: explicitly revoked; `dokimasia_worker`, `dokimasia_ops`, and
+--     `dokimasia_monitor` receive no grants (preserving migration 025 defaults).
 --
 -- Safe to run on fresh databases (after 001..035) and safe to re-run idempotently.
 
@@ -112,7 +114,8 @@ WHERE (
 -- Intentionally omits security_barrier so PostgreSQL can flatten the view and push
 -- ORDER BY first_seen DESC, uid DESC LIMIT N directly into mail_mailbox_first_seen_uid_idx;
 -- it projects only header/verdict columns (never reasons or decision_evidence), and
--- dokimasia_cards already holds column-level SELECT (status) on dokimasia.mail.
+-- dokimasia_cards only executes fixed parameterized portal queries (never ad-hoc SQL),
+-- while already holding SELECT on portal_mail_stream and column-level SELECT (status) on mail.
 CREATE OR REPLACE VIEW dokimasia.portal_mail_stream_light AS
 SELECT m.mailbox,
        m.uidvalidity,

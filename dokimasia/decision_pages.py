@@ -247,7 +247,7 @@ details.audit-drawer[open]>summary::after{transform:rotate(90deg)}
 .sub-tabs a[aria-current] .sub-tab-count{background:#ffffff30;color:#fff}
 .hub-subtitle{margin:0 0 .95rem;font-size:.9rem;color:var(--muted)}
 .section-head{display:flex;align-items:baseline;justify-content:space-between;gap:.5rem 1rem;flex-wrap:wrap;margin:0 0 .65rem}
-.section-head h2{margin:0}
+.section-head h2,.section-head h3{margin:0}
 .section-link{font-size:.86rem;font-weight:650;text-decoration:none;white-space:nowrap}
 .section-link:hover{text-decoration:underline}
 a.badge-link{text-decoration:none;transition:filter .14s ease}

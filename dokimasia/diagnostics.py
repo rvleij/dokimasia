@@ -277,7 +277,7 @@ def statistics(cur, scope):
             count(*) FILTER (WHERE metrics ? 'ocr_fail_reason') AS failures,
             count(*) FILTER (WHERE metrics->>'ocr_fail_reason'='timeout' OR metrics->'ocr_timed_out'='true') AS timeouts,
             count(*) FILTER (WHERE stage='ocr_recheck' AND outcome <> 'skipped') AS rechecks,
-            (SELECT jsonb_object_agg(bucket, n)
+            (SELECT jsonb_object_agg(COALESCE(bucket, ''), n)
              FROM (
                  SELECT metrics->>'mime_bucket' AS bucket, count(*) AS n
                  FROM att

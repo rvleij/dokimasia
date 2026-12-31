@@ -1635,7 +1635,7 @@ class CardHandler(BaseHTTPRequestHandler):
                     toon = filters.get('toon', '')
                     if (set(filters) - {'weergave', 'mailbox', 'oordeel', 'q', 'pagina', 'toon'}
                             or verdict not in portal_read.VERDICT_FILTER_VALUES
-                            or (toon and (not toon.isdigit() or int(toon) not in portal_read.PORTAL_PAGE_LIMITS))
+                            or (toon and toon not in portal_read.PORTAL_PAGE_LIMIT_STRS)
                             or len(q) > 80 or not re.fullmatch('[0-9]{1,5}', number)):
                         return self._respond(404, '')
                     limit = int(toon) if toon else portal_read.MAIL_STREAM_DEFAULT_LIMIT
@@ -1675,7 +1675,7 @@ class CardHandler(BaseHTTPRequestHandler):
                     melding = filters.get('melding', '')
                     if (set(filters) - {'weergave', 'mailbox', 'soort', 'q', 'pagina', 'toon', 'melding'}
                             or kind not in portal_read.KIND_FILTER_VALUES
-                            or (toon and (not toon.isdigit() or int(toon) not in portal_read.PORTAL_PAGE_LIMITS))
+                            or (toon and toon not in portal_read.PORTAL_PAGE_LIMIT_STRS)
                             or (melding and melding not in (self.CATCHUP_NOTICES | self.WRITE_POLICY_NOTICES))
                             or len(q) > 80 or not re.fullmatch('[0-9]{1,5}', number)):
                         return self._respond(404, '')
@@ -1730,7 +1730,7 @@ class CardHandler(BaseHTTPRequestHandler):
                     if (set(filters) - {'weergave', 'mailbox', 'tab', 'uitkomst', 'pagina', 'toon', 'melding'}
                             or tab not in ('', 'ai', 'iban')
                             or (tab == 'iban' and ('uitkomst' in filters or 'pagina' in filters or 'toon' in filters))
-                            or (toon and (not toon.isdigit() or int(toon) not in portal_read.PORTAL_PAGE_LIMITS))
+                            or (toon and toon not in portal_read.PORTAL_PAGE_LIMIT_STRS)
                             or outcome not in portal_read.INVESTIGATOR_OUTCOME_FILTERS
                             or not re.fullmatch('[0-9]{1,5}', number)
                             or notice not in ('', 'anchored', 'dismissed', 'flagged',

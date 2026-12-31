@@ -26,6 +26,7 @@ CATCHUP_SCOPES = ('next_500', 'days_90', 'days_365', 'all_remaining')
 CATCHUP_BATCH_SIZES = (10, 25, 50, 100)
 CATCHUP_ESTIMATED_TOKENS_PER_MAIL = 2200
 PORTAL_PAGE_LIMITS = (20, 50, 100)
+PORTAL_PAGE_LIMIT_STRS = frozenset(str(n) for n in PORTAL_PAGE_LIMITS)
 MAIL_STREAM_DEFAULT_LIMIT = 20
 LEARNING_DEFAULT_LIMIT = 20
 INVESTIGATED_DEFAULT_LIMIT = 20
@@ -35,7 +36,7 @@ from . import instance as _instance
 
 
 def _scope(labels) -> list[str]:
-    return _instance.scope_addresses(labels)
+    return list(dict.fromkeys(_instance.scope_addresses(labels)))
 
 
 def _safe_query(cur, sql: str, params=()):
@@ -554,7 +555,7 @@ def mail_stream(conn, labels, *, verdict: str = '', query: str = '', offset: int
                            ORDER BY v.first_seen DESC, v.uid DESC
                            LIMIT %s OFFSET %s''',
                         (scope, off + lim + 1, lim + 1, off),
-                    ) or []
+                    )
                 else:
                     clauses = ['ms.mailbox = ANY(%s)']
                     params: list = [scope]
@@ -587,8 +588,10 @@ def mail_stream(conn, labels, *, verdict: str = '', query: str = '', offset: int
                             ORDER BY ms.first_seen DESC, ms.uid DESC
                             LIMIT %s OFFSET %s''',
                         tuple(params),
-                    ) or []
+                    )
 
+                if key_rows is None:
+                    return {'available': False, 'rows': [], 'counts': {}, 'has_more': False}
                 has_more = len(key_rows) > lim
                 page_keys = key_rows[:lim]
                 page_rows: list[dict] = []
@@ -623,7 +626,8 @@ def mail_stream(conn, labels, *, verdict: str = '', query: str = '', offset: int
                                 FROM unnest(%s::text[], %s::bigint[], %s::bigint[]) AS k(mailbox, uidvalidity, uid)
                                 JOIN {active_inv} ir
                                   ON ir.mailbox = k.mailbox AND ir.uidvalidity = k.uidvalidity AND ir.uid = k.uid
-                                WHERE ir.mailbox = ANY(%s)''',
+                                WHERE ir.mailbox = ANY(%s)
+                                ORDER BY ir.job_id ASC''',
                             (k_mbs, k_uvs, k_uids, scope),
                         ) or []
                         inv_by_key = {

@@ -251,8 +251,9 @@ class PortalOverviewPerfPgTests(DecisionFixture, unittest.TestCase):
                    (%s, 1, 'attachment', 'ok', 0, 20, '{"ocr_attempted": true}'::jsonb),
                    (%s, 2, 'attachment', 'unsupported', 20, 5, '{"mime_bucket": "archive"}'::jsonb),
                    (%s, 3, 'attachment', 'unsupported', 25, 5, '{"mime_bucket": "archive"}'::jsonb),
-                   (%s, 4, 'ocr_recheck', 'ok', 30, 10, '{"ocr_timed_out": true}'::jsonb)""",
-                (run_id, run_id, run_id, run_id),
+                   (%s, 4, 'attachment', 'unsupported', 27, 5, '{}'::jsonb),
+                   (%s, 5, 'ocr_recheck', 'ok', 30, 10, '{"ocr_timed_out": true}'::jsonb)""",
+                (run_id, run_id, run_id, run_id, run_id),
             )
         self.admin.commit()
 
@@ -291,13 +292,13 @@ class PortalOverviewPerfPgTests(DecisionFixture, unittest.TestCase):
             self.assertEqual(st["investigator"]["avg_tools"], 1.0)
             self.assertEqual(st["investigator"]["top_gate_reasons_30d"], [{"reason": "rdap_young", "count": 1}])
 
-            # Diagnostics merged attachment CTE
+            # Diagnostics merged attachment CTE (including NULL mime_bucket -> 'other')
             analysis_stats = st["telemetry"]["analysis"]
             self.assertEqual(analysis_stats["attempts"], 1)
             self.assertEqual(analysis_stats["successful"], 1)
             self.assertEqual(analysis_stats["timeouts"], 1)
             self.assertEqual(analysis_stats["rechecks"], 1)
-            self.assertEqual(analysis_stats["unsupported"], {"archive": 2})
+            self.assertEqual(analysis_stats["unsupported"], {"archive": 2, "other": 1})
 
             # Compare signal extraction parity directly against full portal_mail_stream rows
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -329,7 +330,7 @@ class PortalOverviewPerfPgTests(DecisionFixture, unittest.TestCase):
             # Verify diagnostics.statistics() directly with explicit call
             with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
                 d_st = diagnostics.statistics(cur, [ALICE_MB])
-                self.assertEqual(d_st["unsupported"], {"archive": 2})
+                self.assertEqual(d_st["unsupported"], {"archive": 2, "other": 1})
 
     def test_large_mailbox_explain_uses_new_indexes(self):
         now = time.time()
@@ -494,12 +495,17 @@ class PortalOverviewPerfPgTests(DecisionFixture, unittest.TestCase):
         self.assertIn("Showing 1–55", i100)
         self.assertNotIn("Show more", i100)
 
-        # Invalid toon values & tab=iban&toon=50 return 404
+        # Invalid toon values (including Unicode digits and leading zeros) & tab=iban&toon=50 return 404
         for bad_url in (
             "/?weergave=mailstroom&toon=999",
             "/?weergave=mailstroom&toon=abc",
+            "/?weergave=mailstroom&toon=%C2%B2",
+            "/?weergave=mailstroom&toon=%D9%A2%D9%A0",
+            "/?weergave=mailstroom&toon=020",
             "/?weergave=leren&toon=10",
+            "/?weergave=leren&toon=%C2%B2",
             "/?weergave=onderzocht&toon=0",
+            "/?weergave=onderzocht&toon=%D9%A2%D9%A0",
             "/?weergave=onderzocht&tab=iban&toon=50",
         ):
             with self.subTest(bad_url=bad_url):
