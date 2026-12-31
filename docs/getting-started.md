@@ -10,7 +10,7 @@ Dokimasia uses **PostgreSQL 17 + pgvector** (bundled in [`compose.yaml`](../comp
 
 1. **Docker Engine + Docker Compose >= 2.24.0** (`docker compose version`).
 2. **An IMAP mailbox** — standard IMAP (`Mailcow/Dovecot`, `Fastmail`, generic IMAP with an **IMAP-only app password**) or **Gmail / Google Workspace** (App Password). *(Outlook.com / Hotmail / Microsoft 365 requires OAuth2 and is not supported.)* See [**IMAP Provider Setup**](imap-providers.md).
-3. **An OpenAI-compatible LLM API key** (Ollama Cloud, OpenAI, OpenRouter, DeepInfra, or local Ollama/vLLM). See [**LLM Models & Provider Guide**](llm-providers.md).
+3. **An LLM API key** — OpenAI-compatible (Ollama Cloud, OpenAI, OpenRouter, DeepInfra, or local Ollama/vLLM) or native **Anthropic Messages API** (`ANTHROPIC_API_KEY`). See [**LLM Models & Provider Guide**](llm-providers.md).
 
 ---
 
@@ -97,7 +97,7 @@ docker compose ps -a
 
 On startup, Docker Compose runs:
 1. `postgres` (`pgvector/pgvector:0.8.7-pg17-trixie`).
-2. `migrate` (one-shot): creates least-privilege database roles and applies SQL migrations (`001`–`032`).
+2. `migrate` (one-shot): creates least-privilege database roles and applies SQL migrations (`001`–`036`).
 3. `egress-proxy`: internal-network allowlist proxy, `GET`-only lookup broker, and bounded `:5353` DNS forwarder.
 4. `dokimasia`: per-mailbox worker (live `< 2s` triage, 30-day catch-up, Investigator, `Sent` Watch, hourly `baseline`, 15-min `profile-backfill`).
 5. `ops`: IMAP-free, socketless scheduler (digests, alerts, relation/tactic/intel/calibration jobs).

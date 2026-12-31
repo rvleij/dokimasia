@@ -8,7 +8,7 @@ Starting with **v2026.12.20** (Compose Schema 2), PostgreSQL roles, network boun
 
 | Service | Network Access | PostgreSQL Login | Secrets Held | Docker Socket | Seccomp |
 |---|---|---|---|---|---|
-| **`dokimasia`** *(or `dokimasia-<label>`)* | `db_worker_net` + `egress_net` | `dokimasia_worker` *(or `dokimasia_mb_<slug>` with PG17 RLS)* | Own mailbox IMAP + LLM keys only | **None** | `deploy/seccomp-app.json` |
+| **`dokimasia`** *(or `dokimasia-<label>`)* | `db_worker_net` + `egress_net` | `dokimasia_worker` *(or `dokimasia_mb_<slug>` with PG17 RLS)* | Own mailbox IMAP + LLM keys only (incl. `ANTHROPIC_API_KEY`) | **None** | `deploy/seccomp-app.json` |
 | **`ops`** | `db_worker_net` + `egress_net` | `dokimasia_ops` | **Zero IMAP**, LLM/embeddings + notify only | **None** | `deploy/seccomp-app.json` |
 | **`portal`** | `db_portal_net` + `status_net` + `portal_ingress` | `dokimasia_cards` (views + RPCs only) | Portal session & card signing keys only | **None** | `deploy/seccomp-app.json` |
 | **`watchdog`** *(`operator`)* | `db_worker_net` + `egress_net` | `dokimasia_monitor` (read-only) | Notify credentials only | **None** | `deploy/seccomp-app.json` |
@@ -25,12 +25,12 @@ Starting with **v2026.12.20** (Compose Schema 2), PostgreSQL roles, network boun
 ## 2. Zero Owner Credentials & Least-Privilege PostgreSQL Roles
 
 - **No owner passwords in runtime containers:** `PGPASSWORD`, `POSTGRES_PASSWORD`, and owner `DOKIMASIA_DSN` values go only to `postgres` and the one-shot `migrate` job (`deploy/env/*` + `dokimasia/service_env.py`). `service_env.validate_rendered()` and `migrate --verify-logins` fail closed if any runtime service references an owner role.
-- **Scoped runtime roles (`025`–`032`):**
-  - `dokimasia_worker` / `dokimasia_mb_<slug>` (isolated per-mailbox mode): scoped mail, baseline, decision, non-proof `profile_manual_portal` reads (`029`), opt-in live-relation access (`029`, `031`), and durable quarantine flag/label retry queue (`032`). `028-mailbox-rls-isolation.sql`, `030-mailbox-recipients-and-campaigns.sql`, and `032-quarantine-mark-queue.sql` enforce PostgreSQL 17 **`RESTRICTIVE` Row-Level Security** bound to `session_user` via `STABLE` lookup so Mailbox A cannot read or mutate Mailbox B's mail, recipients, contacts, decisions, quarantine marks, relation corpus, or notice batches.
-  - `dokimasia_ops`: scheduled digest, feed, calibration, and cleanup jobs with **zero IMAP credentials** and zero direct mailbox writes.
+- **Scoped runtime roles (`025`–`036`):**
+  - `dokimasia_worker` / `dokimasia_mb_<slug>` (isolated per-mailbox mode): scoped mail, baseline, decision, non-proof `profile_manual_portal` reads (`029`), opt-in live-relation access (`029`, `031`), durable quarantine flag/label retry queue (`032`), and read-only `public_threat_url_hash` (`035`). `028-mailbox-rls-isolation.sql`, `030-mailbox-recipients-and-campaigns.sql`, and `032-quarantine-mark-queue.sql` enforce PostgreSQL 17 **`RESTRICTIVE` Row-Level Security** bound to `session_user` via `STABLE` lookup so Mailbox A cannot read or mutate Mailbox B's mail, recipients, contacts, decisions, quarantine marks, relation corpus, or notice batches.
+  - `dokimasia_ops`: scheduled digest, feed (incl. `public_threat_url_hash` RW in `035`), calibration, and cleanup jobs with **zero IMAP credentials** and zero direct mailbox writes.
   - `dokimasia_monitor`: read-only health views for `watchdog`.
-  - `dokimasia_cards`: portal security-barrier views and guarded decision/recovery RPCs.
-  - `dokimasia_backup`: isolated `BYPASSRLS` read-only role used solely by `dokimasia.backup_job` into a private `0700` volume (`dokimasia_admin_backups`), verified via `scripts/dokimasia-restore-verify.py`.
+  - `dokimasia_cards`: portal security-barrier and narrow performance views (`036`: `portal_mail_stream_light`, `portal_investigator_outcomes`, `portal_mail_ocr_events`, `portal_mail_signals_light`, plus recreated `flag_dashboard` with `security_barrier = true`) and guarded decision/recovery RPCs; zero access to `public_threat_url_hash`.
+  - `dokimasia_backup`: isolated `BYPASSRLS` read-only role used solely by `dokimasia.backup_job` into a private `0700` volume (`dokimasia_admin_backups`), verified via `scripts/dokimasia-restore-verify.py` (includes `SELECT` on `035`/`036` tables/views).
 
 ---
 

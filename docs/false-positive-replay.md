@@ -24,6 +24,16 @@ comparison between successive waves. The separate 2,304-case test freezes
 the lowering outcomes, targets and primary reasons across level,
 confidence, authentication, request type, sent proof, history and payment URL.
 
+## Grounding sensitivity audit (`--sensitivity`)
+
+Run `python3 scripts/replay_false_positives.py --sensitivity` (optionally with
+`--output /tmp/sensitivity.json`) to verify deterministic grounding contracts
+across four offline ToolBelt outcome modes: `none`, `dns_only`, `aged_domain`,
+and `correspondence`. It confirms zero harmful misses, zero direct-vs-worker
+disagreements, audit pivots staying held in every mode, and soft lookalikes
+clearing strictly under `aged_domain` corroboration — printing aggregate counts
+only to stdout (`passed`, `modes`, `failures`).
+
 ## Dual-lens evaluation
 
 Every replay summary also reports a dual-lens view to verify both universal
