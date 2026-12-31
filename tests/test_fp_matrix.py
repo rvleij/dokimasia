@@ -24,9 +24,12 @@ def expected(level, confidence, auth, kind, sent, org, link):
         return "soft_clear", 0, "ai_lowering_allowed"
     if kind == "bill" and org and len(auth) == 2 and not link:
         return "soft_clear", 0, "ai_lowering_allowed"
-    # Option B Contract 4 (grounded_ai_clear): single-cue non-Tier-1 soft flags clear;
-    # credentials, non-bill payment requests, unauthenticated bills, and external payment links stay blocked.
-    if kind in {"routine", "paid_service", "personal_data", "off_channel"}:
+    # Option B + v26 PR 1 Contract 4 (grounded_ai_clear): routine/paid_service clear;
+    # personal_data and off_channel require verified Sent solicitation (or two-way history)
+    # and zero reply-redirect / pivot risk.
+    if kind in {"routine", "paid_service"}:
+        return "soft_clear", 0, "grounded_ai_clear"
+    if kind in {"personal_data", "off_channel"} and sent:
         return "soft_clear", 0, "grounded_ai_clear"
     if kind in {"bill", "manual"} and len(auth) == 2 and not link:
         return "soft_clear", 0, "grounded_ai_clear"

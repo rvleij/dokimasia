@@ -425,7 +425,8 @@ class Wave3BContextualSignalsTests(unittest.TestCase):
         self.assertTrue(gate_custom["investigate"])
         self.assertIn("cross_domain_reply_to", gate_custom["reasons"])
 
-        # Confirm cross_domain_reply_to alone does NOT trigger freemail reply_redirect_sensitive_ask veto!
+        # v26 PR 1: non-freemail cross_domain_reply_to paired with a sensitive ask now triggers
+        # reply_redirect_sensitive_ask unless thread continuity proves the Reply-To domain was established.
         contract = investigator.verify_evidence_contract(
             phase1_level=1,
             phase1_verdict="review",
@@ -439,7 +440,24 @@ class Wave3BContextualSignalsTests(unittest.TestCase):
             },
             relation={"in_n": 3, "out_n": 1, "in_junk": 0},
         )
-        self.assertNotIn("reply_redirect_sensitive_ask", contract["blocked_reasons"])
+        self.assertEqual(contract["outcome"], "keep_human")
+        self.assertIn("reply_redirect_sensitive_ask", contract["blocked_reasons"])
+
+        contract_known_rt = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="review",
+            signals={**sig_custom, "floor": "review", "hard": False},
+            verdict_obj=classify.Verdict(verdict="review", asks_for={"personal_data": True}),
+            payment={},
+            inv_result={"verdict": "safe", "confidence": 0.94},
+            tool_evidence={
+                "tools_called": ["get_baselines_and_payments"],
+                "tool_outcomes": [{"tool": "get_baselines_and_payments", "status": "observed", "items": 2}],
+            },
+            relation={"in_n": 3, "out_n": 1, "in_junk": 0},
+            thread_pivot={"known_thread": True, "prior_reply_to_domains": ["other-custom-domain.example"]},
+        )
+        self.assertNotIn("reply_redirect_sensitive_ask", contract_known_rt["blocked_reasons"])
 
         # 5. Freemail Reply-To -> preserves existing freemail_reply_to veto!
         msg_free = features.parse_message(_eml(

@@ -263,31 +263,43 @@ def _auth_warnings(cur, scope):
 def statistics(cur, scope):
     days = min(30, _days())
     params = (scope, days)
-    counts = _query(cur, """SELECT
-        count(*) FILTER (WHERE metrics->'ocr_attempted'='true') AS attempts,
-        count(*) FILTER (WHERE metrics->'ocr_attempted'='true' AND NOT metrics ? 'ocr_fail_reason'
-                          AND outcome IN ('ok','no_text')) AS successful,
-        count(*) FILTER (WHERE metrics ? 'ocr_fail_reason') AS failures,
-        count(*) FILTER (WHERE metrics->>'ocr_fail_reason'='timeout' OR metrics->'ocr_timed_out'='true') AS timeouts,
-        count(*) FILTER (WHERE stage='ocr_recheck' AND outcome <> 'skipped') AS rechecks
-        FROM portal_analysis_events WHERE mailbox=ANY(%s)
-          AND started_at >= now()-make_interval(days => %s) AND stage IN ('attachment','ocr_recheck')
-        """, params)
+    counts = _query(cur, """WITH att AS (
+            SELECT stage, outcome, metrics
+            FROM portal_analysis_events
+            WHERE mailbox=ANY(%s)
+              AND started_at >= now()-make_interval(days => %s)
+              AND stage IN ('attachment','ocr_recheck')
+        )
+        SELECT
+            count(*) FILTER (WHERE metrics->'ocr_attempted'='true') AS attempts,
+            count(*) FILTER (WHERE metrics->'ocr_attempted'='true' AND NOT metrics ? 'ocr_fail_reason'
+                              AND outcome IN ('ok','no_text')) AS successful,
+            count(*) FILTER (WHERE metrics ? 'ocr_fail_reason') AS failures,
+            count(*) FILTER (WHERE metrics->>'ocr_fail_reason'='timeout' OR metrics->'ocr_timed_out'='true') AS timeouts,
+            count(*) FILTER (WHERE stage='ocr_recheck' AND outcome <> 'skipped') AS rechecks,
+            (SELECT jsonb_object_agg(COALESCE(bucket, ''), n)
+             FROM (
+                 SELECT metrics->>'mime_bucket' AS bucket, count(*) AS n
+                 FROM att
+                 WHERE stage='attachment' AND outcome='unsupported'
+                 GROUP BY 1
+             ) b) AS unsupported_map
+        FROM att""", params)
     if not counts:
         return {}
-    result = dict(counts[0], days=days, unsupported={}, timings={}, auth_warnings=_auth_warnings(cur, scope))
+    row0 = dict(counts[0])
+    unsupported_raw = row0.pop('unsupported_map', None)
+    result = dict(row0, days=days, unsupported={}, timings={}, auth_warnings=_auth_warnings(cur, scope))
+    unsupported = defaultdict(int)
+    if isinstance(unsupported_raw, dict):
+        for bucket, n in unsupported_raw.items():
+            unsupported[schema.code(bucket, schema.ENUMS['mime_bucket'])] += int(n or 0)
+    result['unsupported'] = dict(unsupported)
     runs = _query(cur, """SELECT count(*) FILTER (WHERE kind <> 'recovery' AND (attempt>1 OR trigger_code='retry')) AS retries,
         ceil(extract(epoch FROM now()-min(started_at))/86400)::int AS days
         FROM portal_analysis_runs WHERE mailbox=ANY(%s) AND started_at>=now()-make_interval(days=>%s)""", params)
     if runs:
         result.update(retries=runs[0]['retries'], days=max(0, min(days, runs[0]['days'] or 0)))
-    buckets = _query(cur, """SELECT metrics->>'mime_bucket' AS bucket, count(*) AS n
-        FROM portal_analysis_events WHERE mailbox=ANY(%s) AND started_at>=now()-make_interval(days=>%s)
-        AND stage='attachment' AND outcome='unsupported' GROUP BY 1""", params)
-    unsupported = defaultdict(int)
-    for row in buckets or []:
-        unsupported[schema.code(row['bucket'], schema.ENUMS['mime_bucket'])] += row['n']
-    result['unsupported'] = dict(unsupported)
     timings = _query(cur, """SELECT label, percentile_disc(ARRAY[0.5,0.95]) WITHIN GROUP (ORDER BY ms) AS q
         FROM portal_analysis_events CROSS JOIN LATERAL (VALUES
             (stage,duration_ms), ('lock_wait', CASE WHEN metrics->>'lock_wait_ms' ~ '^[0-9]{1,10}$' THEN (metrics->>'lock_wait_ms')::bigint END),

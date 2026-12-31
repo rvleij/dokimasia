@@ -161,7 +161,7 @@ class ReviewTelemetryPgTests(DecisionFixture, unittest.TestCase):
     def test_stale_hold_releases_the_original_warning(self):
         self.queue_manual()
         self.query("""UPDATE investigator_job SET hold_alert=true, phase1_level=1,
-                      created_at=now()-interval '1 hour'""")
+                      created_at=now()-interval '1 hour', lease_until=now()-interval '1 minute'""")
         self.assertEqual(worker.expire_stale_held_jobs(self.store, MB), 1)
         self.assertEqual(self.query("SELECT outcome FROM investigator_outbox"), [("fallback_alert",)])
         self.assertEqual(self.query("""
@@ -170,7 +170,8 @@ class ReviewTelemetryPgTests(DecisionFixture, unittest.TestCase):
 
     def test_late_worker_cannot_claim_outbox_created_by_recovery(self):
         job = self.queue_manual()
-        self.query("UPDATE investigator_job SET hold_alert=true, created_at=now()-interval '1 hour'")
+        self.query("""UPDATE investigator_job SET hold_alert=true,
+                      created_at=now()-interval '1 hour', lease_until=now()-interval '1 minute'""")
         job["hold_alert"] = True
         self.assertEqual(worker.expire_stale_held_jobs(self.store, MB), 1)
         with mock.patch.object(worker, "_fetch_raw_peek_readonly", return_value=b"\r\n"):

@@ -25,13 +25,18 @@ CATCHUP_COMMANDS = frozenset({'start', 'pause', 'resume', 'cancel', 'dismiss', '
 CATCHUP_SCOPES = ('next_500', 'days_90', 'days_365', 'all_remaining')
 CATCHUP_BATCH_SIZES = (10, 25, 50, 100)
 CATCHUP_ESTIMATED_TOKENS_PER_MAIL = 2200
+PORTAL_PAGE_LIMITS = (20, 50, 100)
+PORTAL_PAGE_LIMIT_STRS = frozenset(str(n) for n in PORTAL_PAGE_LIMITS)
+MAIL_STREAM_DEFAULT_LIMIT = 20
+LEARNING_DEFAULT_LIMIT = 20
+INVESTIGATED_DEFAULT_LIMIT = 20
 
 
 from . import instance as _instance
 
 
 def _scope(labels) -> list[str]:
-    return _instance.scope_addresses(labels)
+    return list(dict.fromkeys(_instance.scope_addresses(labels)))
 
 
 def _safe_query(cur, sql: str, params=()):
@@ -432,16 +437,22 @@ def overview_agent_summary(cur, scope: list[str], *, actor=None) -> dict:
     if rec_rows:
         out['pending_iban_receipts'] = int(rec_rows[0]['n'] or 0)
 
+    inv_view = (
+        'portal_investigator_outcomes'
+        if _regclass_exists(cur, 'portal_investigator_outcomes')
+        else 'portal_investigator_runs'
+    )
     inv_rows = _safe_query(
         cur,
-        '''SELECT count(*) FILTER (WHERE job_status IN ('queued', 'running'))::int AS active_n,
-                  count(*) FILTER (WHERE job_created_at >= now() - interval '7 days')::int AS total_7d,
-                  count(*) FILTER (WHERE job_created_at >= now() - interval '7 days'
-                                     AND contract_outcome IN ('soft_clear', 'iban_verified_clear', 'iban_observed_clear'))::int AS cleared_7d,
-                  count(*) FILTER (WHERE job_created_at >= now() - interval '7 days'
-                                     AND contract_outcome = 'upgrade')::int AS upgraded_7d
-           FROM portal_investigator_runs
-           WHERE mailbox = ANY(%s)''',
+        f'''SELECT count(*) FILTER (WHERE job_status IN ('queued', 'running'))::int AS active_n,
+                   count(*) FILTER (WHERE job_created_at >= now() - interval '7 days')::int AS total_7d,
+                   count(*) FILTER (WHERE job_created_at >= now() - interval '7 days'
+                                      AND contract_outcome IN ('soft_clear', 'iban_verified_clear', 'iban_observed_clear'))::int AS cleared_7d,
+                   count(*) FILTER (WHERE job_created_at >= now() - interval '7 days'
+                                      AND contract_outcome = 'upgrade')::int AS upgraded_7d
+            FROM {inv_view}
+            WHERE mailbox = ANY(%s)
+              AND (job_status IN ('queued', 'running') OR job_created_at >= now() - interval '7 days')''',
         (scope,),
     )
     if inv_rows:
@@ -477,7 +488,7 @@ def mailclient_states(cur, scope: list[str], decision_ids: list[int]) -> dict[in
     }
 
 
-def mail_stream(conn, labels, *, verdict: str = '', query: str = '', offset: int = 0, limit: int = 50) -> dict:
+def mail_stream(conn, labels, *, verdict: str = '', query: str = '', offset: int = 0, limit: int = MAIL_STREAM_DEFAULT_LIMIT) -> dict:
     """List recent classified mails (including safe/unflagged mails) within ACL scope."""
     scope = _scope(labels)
     if not scope:
@@ -490,11 +501,157 @@ def mail_stream(conn, labels, *, verdict: str = '', query: str = '', offset: int
     with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
         since_7d = time.time() - 7 * 86400
-        has_inv = _regclass_exists(cur, 'portal_investigator_runs')
+        has_light = _regclass_exists(cur, 'portal_mail_stream_light')
+        has_inv_out = _regclass_exists(cur, 'portal_investigator_outcomes')
+        has_inv_runs = False if has_inv_out else _regclass_exists(cur, 'portal_investigator_runs')
+        inv_view = 'portal_investigator_outcomes' if has_inv_out else ('portal_investigator_runs' if has_inv_runs else None)
         eff_expr = (
             "CASE WHEN ir.contract_outcome IN ('soft_clear', 'iban_verified_clear', 'iban_observed_clear') "
             "AND ir.verdict IS NOT NULL THEN ir.verdict ELSE ms.verdict END"
         )
+
+        if has_light:
+            counts_rows = None
+            active_inv = inv_view
+            if active_inv:
+                inv_join = (
+                    f'LEFT JOIN {active_inv} ir '
+                    'ON ir.mailbox = ms.mailbox AND ir.uidvalidity = ms.uidvalidity AND ir.uid = ms.uid'
+                )
+                counts_rows = _safe_query(
+                    cur,
+                    f'''SELECT COALESCE({eff_expr}, 'overig') AS verdict, count(*)::int AS n
+                        FROM portal_mail_stream_light ms
+                        {inv_join}
+                        WHERE ms.mailbox = ANY(%s) AND ms.first_seen >= %s
+                        GROUP BY COALESCE({eff_expr}, 'overig')''',
+                    (scope, since_7d),
+                )
+                if counts_rows is None:
+                    active_inv = None
+            if counts_rows is None:
+                counts_rows = _safe_query(
+                    cur,
+                    '''SELECT COALESCE(verdict, 'overig') AS verdict, count(*)::int AS n
+                       FROM portal_mail_stream_light
+                       WHERE mailbox = ANY(%s) AND first_seen >= %s
+                       GROUP BY COALESCE(verdict, 'overig')''',
+                    (scope, since_7d),
+                )
+            if counts_rows is not None:
+                counts = {r['verdict']: int(r['n']) for r in counts_rows}
+                if not verdict and not like_pat and off <= 5000:
+                    key_rows = _safe_query(
+                        cur,
+                        '''SELECT v.mailbox, v.uidvalidity, v.uid, v.first_seen
+                           FROM unnest(%s::text[]) AS s(mb)
+                           CROSS JOIN LATERAL (
+                               SELECT ms.mailbox, ms.uidvalidity, ms.uid, ms.first_seen
+                               FROM portal_mail_stream_light ms
+                               WHERE ms.mailbox = s.mb
+                               ORDER BY ms.first_seen DESC, ms.uid DESC
+                               LIMIT %s
+                           ) v
+                           ORDER BY v.first_seen DESC, v.uid DESC
+                           LIMIT %s OFFSET %s''',
+                        (scope, off + lim + 1, lim + 1, off),
+                    )
+                else:
+                    clauses = ['ms.mailbox = ANY(%s)']
+                    params: list = [scope]
+                    join_sql = ''
+                    if verdict and active_inv:
+                        join_sql = (
+                            f'LEFT JOIN {active_inv} ir '
+                            'ON ir.mailbox = ms.mailbox AND ir.uidvalidity = ms.uidvalidity AND ir.uid = ms.uid'
+                        )
+                        if verdict == 'flagged':
+                            clauses.append(f"{eff_expr} IN ('review', 'suspicious', 'phishing')")
+                        elif verdict in ('safe', 'review', 'suspicious', 'phishing'):
+                            clauses.append(f'{eff_expr} = %s')
+                            params.append(verdict)
+                    elif verdict == 'flagged':
+                        clauses.append("ms.verdict IN ('review', 'suspicious', 'phishing')")
+                    elif verdict in ('safe', 'review', 'suspicious', 'phishing'):
+                        clauses.append('ms.verdict = %s')
+                        params.append(verdict)
+                    if like_pat:
+                        clauses.append("(ms.from_addr ILIKE %s OR ms.from_domain ILIKE %s OR COALESCE(ms.subject, '') ILIKE %s)")
+                        params.extend([like_pat, like_pat, like_pat])
+                    params.extend([lim + 1, off])
+                    key_rows = _safe_query(
+                        cur,
+                        f'''SELECT ms.mailbox, ms.uidvalidity, ms.uid, ms.first_seen
+                            FROM portal_mail_stream_light ms
+                            {join_sql}
+                            WHERE {' AND '.join(clauses)}
+                            ORDER BY ms.first_seen DESC, ms.uid DESC
+                            LIMIT %s OFFSET %s''',
+                        tuple(params),
+                    )
+
+                if key_rows is None:
+                    return {'available': False, 'rows': [], 'counts': {}, 'has_more': False}
+                has_more = len(key_rows) > lim
+                page_keys = key_rows[:lim]
+                page_rows: list[dict] = []
+                if page_keys:
+                    k_mbs = [str(k['mailbox']) for k in page_keys]
+                    k_uvs = [int(k['uidvalidity']) for k in page_keys]
+                    k_uids = [int(k['uid']) for k in page_keys]
+                    hydrated = _safe_query(
+                        cur,
+                        '''SELECT ms.mailbox, ms.uidvalidity, ms.uid, ms.first_seen, ms.from_addr, ms.from_domain, ms.subject,
+                                  ms.verdict, ms.confidence, ms.category, ms.model, ms.latency_ms,
+                                  ms.decision_id, ms.decision_status, ms.decision_choice, ms.measured
+                           FROM unnest(%s::text[], %s::bigint[], %s::bigint[]) WITH ORDINALITY AS k(mailbox, uidvalidity, uid, ord)
+                           JOIN portal_mail_stream ms
+                             ON ms.mailbox = k.mailbox AND ms.uidvalidity = k.uidvalidity AND ms.uid = k.uid
+                           WHERE ms.mailbox = ANY(%s)
+                           ORDER BY k.ord''',
+                        (k_mbs, k_uvs, k_uids, scope),
+                    )
+                    if hydrated is None:
+                        return {'available': False, 'rows': [], 'counts': {}, 'has_more': False}
+                    page_rows = [dict(r) for r in hydrated]
+                    if active_inv and page_rows:
+                        inv_rows = _safe_query(
+                            cur,
+                            f'''SELECT ir.mailbox, ir.uidvalidity, ir.uid,
+                                       ir.job_id AS inv_job_id,
+                                       ir.contract_outcome AS inv_contract_outcome,
+                                       ir.job_status AS inv_job_status,
+                                       ir.verdict AS inv_verdict,
+                                       ir.pivot_detected AS inv_pivot_detected
+                                FROM unnest(%s::text[], %s::bigint[], %s::bigint[]) AS k(mailbox, uidvalidity, uid)
+                                JOIN {active_inv} ir
+                                  ON ir.mailbox = k.mailbox AND ir.uidvalidity = k.uidvalidity AND ir.uid = k.uid
+                                WHERE ir.mailbox = ANY(%s)
+                                ORDER BY ir.job_id ASC''',
+                            (k_mbs, k_uvs, k_uids, scope),
+                        ) or []
+                        inv_by_key = {
+                            (str(r['mailbox']), int(r['uidvalidity']), int(r['uid'])): r
+                            for r in inv_rows
+                        }
+                        for row in page_rows:
+                            ir = inv_by_key.get((str(row['mailbox']), int(row['uidvalidity']), int(row['uid'])))
+                            if ir and (ir.get('inv_job_id') is not None or ir.get('inv_contract_outcome') or ir.get('inv_job_status')):
+                                row['investigator'] = {
+                                    'outcome': ir.get('inv_contract_outcome') or ir.get('inv_job_status'),
+                                    'status': ir.get('inv_job_status'),
+                                    'verdict': ir.get('inv_verdict'),
+                                    'pivot_detected': bool(ir.get('inv_pivot_detected')),
+                                }
+                return {
+                    'available': True,
+                    'rows': page_rows,
+                    'counts': counts,
+                    'has_more': has_more,
+                }
+
+        # Pre-036 fallback: read directly from portal_mail_stream.
+        has_inv = _regclass_exists(cur, 'portal_investigator_runs')
         inv_join = (
             'LEFT JOIN portal_investigator_runs ir '
             'ON ir.mailbox = ms.mailbox AND ir.uidvalidity = ms.uidvalidity AND ir.uid = ms.uid'
@@ -700,7 +857,7 @@ def mail_detail(conn, labels, mailbox_label: str, uidvalidity: int, uid: int) ->
         return row
 
 
-def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: int = 0, limit: int = 40) -> dict:
+def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: int = 0, limit: int = LEARNING_DEFAULT_LIMIT) -> dict:
     """Read learned sender/relation profiles, conversation profiles, backfill, packs, and tactic memory."""
     scope = _scope(labels)
     if not scope:
@@ -1045,16 +1202,21 @@ def statistics_overview(conn, labels) -> dict:
     with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
 
-        # 1. Verdicts 7d and 30d from portal_mail_stream (ACL-scoped)
+        # 1. Verdicts 7d and 30d from portal_mail_stream_light (ACL-scoped, pre-036 fallback)
+        v30_view = (
+            'portal_mail_stream_light'
+            if _regclass_exists(cur, 'portal_mail_stream_light')
+            else 'portal_mail_stream'
+        )
         v30_rows = _safe_query(
             cur,
-            '''SELECT mailbox, COALESCE(verdict, 'overig') AS verdict,
-                      count(*) FILTER (WHERE first_seen >= %s)::int AS n7,
-                      count(*)::int AS n30
-               FROM portal_mail_stream
-               WHERE mailbox = ANY(%s) AND first_seen >= %s
-               GROUP BY mailbox, COALESCE(verdict, 'overig')
-               ORDER BY mailbox, verdict''',
+            f'''SELECT mailbox, COALESCE(verdict, 'overig') AS verdict,
+                       count(*) FILTER (WHERE first_seen >= %s)::int AS n7,
+                       count(*)::int AS n30
+                FROM {v30_view}
+                WHERE mailbox = ANY(%s) AND first_seen >= %s
+                GROUP BY mailbox, COALESCE(verdict, 'overig')
+                ORDER BY mailbox, verdict''',
             (since_7d, scope, since_30d),
         ) or []
         by_v7: dict[str, int] = {}
@@ -1111,17 +1273,30 @@ def statistics_overview(conn, labels) -> dict:
         out['signals_30d'] = sig30
 
         # 2b. All-mail 30d signal detections across Phase 1–4 signals (ACL-scoped, bounded).
-        all_sig_rows = _safe_query(
-            cur,
-            '''SELECT verdict, measured
-               FROM portal_mail_stream
-               WHERE mailbox = ANY(%s)
-                 AND first_seen >= %s
-                 AND measured IS NOT NULL
-               ORDER BY first_seen DESC
-               LIMIT 5000''',
-            (scope, since_30d),
-        ) or []
+        all_sig_rows = None
+        if _regclass_exists(cur, 'portal_mail_signals_light'):
+            all_sig_rows = _safe_query(
+                cur,
+                '''SELECT verdict, measured
+                   FROM portal_mail_signals_light
+                   WHERE mailbox = ANY(%s)
+                     AND first_seen >= %s
+                   ORDER BY first_seen DESC
+                   LIMIT 5000''',
+                (scope, since_30d),
+            )
+        if all_sig_rows is None:
+            all_sig_rows = _safe_query(
+                cur,
+                '''SELECT verdict, measured
+                   FROM portal_mail_stream
+                   WHERE mailbox = ANY(%s)
+                     AND first_seen >= %s
+                     AND measured IS NOT NULL
+                   ORDER BY first_seen DESC
+                   LIMIT 5000''',
+                (scope, since_30d),
+            ) or []
         sig_all_30d: dict[str, dict[str, int]] = {}
         for r in all_sig_rows:
             is_flagged = str(r.get('verdict') or '') in ('review', 'suspicious', 'phishing')
@@ -1229,19 +1404,24 @@ def statistics_overview(conn, labels) -> dict:
         ) or ())]
 
         # 6. Phase 2–3 Investigator performance, gate reasons, outbox & IBAN receipts (ACL-scoped)
+        inv_stats_view = (
+            'portal_investigator_outcomes'
+            if _regclass_exists(cur, 'portal_investigator_outcomes')
+            else 'portal_investigator_runs'
+        )
         inv_outcome_rows = _safe_query(
             cur,
-            '''SELECT COALESCE(contract_outcome, job_status) AS outcome,
-                      count(*) FILTER (WHERE job_created_at >= now() - interval '7 days')::int AS n7,
-                      count(*)::int AS n30,
-                      COALESCE(sum(latency_ms) FILTER (WHERE latency_ms IS NOT NULL AND latency_ms > 0), 0)::bigint AS lat_sum,
-                      count(*) FILTER (WHERE latency_ms IS NOT NULL AND latency_ms > 0)::int AS lat_n,
-                      COALESCE(sum(tool_call_count) FILTER (WHERE trace_id IS NOT NULL), 0)::bigint AS tools_sum,
-                      count(*) FILTER (WHERE trace_id IS NOT NULL)::int AS traced_n
-               FROM portal_investigator_runs
-               WHERE mailbox = ANY(%s)
-                 AND job_created_at >= now() - interval '30 days'
-               GROUP BY COALESCE(contract_outcome, job_status)''',
+            f'''SELECT COALESCE(contract_outcome, job_status) AS outcome,
+                       count(*) FILTER (WHERE job_created_at >= now() - interval '7 days')::int AS n7,
+                       count(*)::int AS n30,
+                       COALESCE(sum(latency_ms) FILTER (WHERE latency_ms IS NOT NULL AND latency_ms > 0), 0)::bigint AS lat_sum,
+                       count(*) FILTER (WHERE latency_ms IS NOT NULL AND latency_ms > 0)::int AS lat_n,
+                       COALESCE(sum(tool_call_count) FILTER (WHERE trace_id IS NOT NULL), 0)::bigint AS tools_sum,
+                       count(*) FILTER (WHERE trace_id IS NOT NULL)::int AS traced_n
+                FROM {inv_stats_view}
+                WHERE mailbox = ANY(%s)
+                  AND job_created_at >= now() - interval '30 days'
+                GROUP BY COALESCE(contract_outcome, job_status)''',
             (scope,),
         )
         if inv_outcome_rows is not None:
@@ -1285,15 +1465,15 @@ def statistics_overview(conn, labels) -> dict:
 
             gate_rows = _safe_query(
                 cur,
-                '''SELECT reason, count(*)::int AS n
-                   FROM portal_investigator_runs,
-                        LATERAL unnest(gate_reasons) AS reason
-                   WHERE mailbox = ANY(%s)
-                     AND job_created_at >= now() - interval '30 days'
-                     AND reason <> ''
-                   GROUP BY reason
-                   ORDER BY n DESC, reason
-                   LIMIT 10''',
+                f'''SELECT reason, count(*)::int AS n
+                    FROM {inv_stats_view},
+                         LATERAL unnest(gate_reasons) AS reason
+                    WHERE mailbox = ANY(%s)
+                      AND job_created_at >= now() - interval '30 days'
+                      AND reason <> ''
+                    GROUP BY reason
+                    ORDER BY n DESC, reason
+                    LIMIT 10''',
                 (scope,),
             ) or []
             inv['top_gate_reasons_30d'] = [{'reason': str(r['reason']), 'count': int(r['n'])} for r in gate_rows]
@@ -1407,24 +1587,38 @@ def statistics_overview(conn, labels) -> dict:
 
         # 8b. Offline OCR 30-day scan volume (ACL-scoped, safe JSONB equality & ?)
         # Timeout-only messages do not contribute to any successful scan denominator.
-        ocr_rows = _safe_query(cur, '''
-            WITH scans AS (
-                SELECT verdict, measured,
-                       COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_link_host' AS link,
-                       COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_lookalike_domain' AS lookalike,
-                       measured->'ocr_used' = 'true'::jsonb AS used
-                FROM portal_mail_stream
-                WHERE mailbox = ANY(%s) AND first_seen >= %s AND measured IS NOT NULL
-            )
-            SELECT count(*) FILTER (WHERE used OR link OR lookalike) AS scanned,
-                   count(*) FILTER (WHERE used AND NOT link AND NOT lookalike) AS clean,
-                   count(*) FILTER (WHERE link) AS link_hits,
-                   count(*) FILTER (WHERE lookalike) AS lookalike_hits,
-                   count(*) FILTER (WHERE (used OR link OR lookalike)
-                         AND verdict IN ('review','suspicious','phishing')) AS flagged,
-                   count(*) FILTER (WHERE measured->'ocr_timed_out'='true') AS timed_out,
-                   count(*) FILTER (WHERE measured->'attachment_budget_exceeded'='true') AS budget_exceeded
-            FROM scans''', (scope, since_30d))
+        ocr_rows = None
+        if _regclass_exists(cur, 'portal_mail_ocr_events'):
+            ocr_rows = _safe_query(cur, '''
+                SELECT count(*) FILTER (WHERE used OR link OR lookalike) AS scanned,
+                       count(*) FILTER (WHERE used AND NOT link AND NOT lookalike) AS clean,
+                       count(*) FILTER (WHERE link) AS link_hits,
+                       count(*) FILTER (WHERE lookalike) AS lookalike_hits,
+                       count(*) FILTER (WHERE (used OR link OR lookalike)
+                             AND verdict IN ('review','suspicious','phishing')) AS flagged,
+                       count(*) FILTER (WHERE timed_out) AS timed_out,
+                       count(*) FILTER (WHERE budget_exceeded) AS budget_exceeded
+                FROM portal_mail_ocr_events
+                WHERE mailbox = ANY(%s) AND first_seen >= %s''', (scope, since_30d))
+        if ocr_rows is None:
+            ocr_rows = _safe_query(cur, '''
+                WITH scans AS (
+                    SELECT verdict, measured,
+                           COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_link_host' AS link,
+                           COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_lookalike_domain' AS lookalike,
+                           measured->'ocr_used' = 'true'::jsonb AS used
+                    FROM portal_mail_stream
+                    WHERE mailbox = ANY(%s) AND first_seen >= %s AND measured IS NOT NULL
+                )
+                SELECT count(*) FILTER (WHERE used OR link OR lookalike) AS scanned,
+                       count(*) FILTER (WHERE used AND NOT link AND NOT lookalike) AS clean,
+                       count(*) FILTER (WHERE link) AS link_hits,
+                       count(*) FILTER (WHERE lookalike) AS lookalike_hits,
+                       count(*) FILTER (WHERE (used OR link OR lookalike)
+                             AND verdict IN ('review','suspicious','phishing')) AS flagged,
+                       count(*) FILTER (WHERE measured->'ocr_timed_out'='true') AS timed_out,
+                       count(*) FILTER (WHERE measured->'attachment_budget_exceeded'='true') AS budget_exceeded
+                FROM scans''', (scope, since_30d))
         if ocr_rows:
             out['telemetry']['ocr_30d'].update({k: int(v or 0) for k,v in ocr_rows[0].items()})
         from . import diagnostics
@@ -1438,7 +1632,7 @@ def statistics_overview(conn, labels) -> dict:
     return out
 
 
-def investigated_overview(conn, labels, *, outcome: str = '', offset: int = 0, limit: int = 40) -> dict:
+def investigated_overview(conn, labels, *, outcome: str = '', offset: int = 0, limit: int = INVESTIGATED_DEFAULT_LIMIT) -> dict:
     """Read ACL-scoped AI investigator runs (7d counts + paginated runs), receipts, and outbox/tool telemetry."""
     empty = {
         'available': False,
@@ -1459,13 +1653,18 @@ def investigated_overview(conn, labels, *, outcome: str = '', offset: int = 0, l
 
     with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        inv_counts_view = (
+            'portal_investigator_outcomes'
+            if _regclass_exists(cur, 'portal_investigator_outcomes')
+            else 'portal_investigator_runs'
+        )
         counts_rows = _safe_query(
             cur,
-            '''SELECT COALESCE(contract_outcome, job_status) AS outcome, count(*)::int AS n
-               FROM portal_investigator_runs
-               WHERE mailbox = ANY(%s)
-                 AND job_created_at >= now() - interval '7 days'
-               GROUP BY COALESCE(contract_outcome, job_status)''',
+            f'''SELECT COALESCE(contract_outcome, job_status) AS outcome, count(*)::int AS n
+                FROM {inv_counts_view}
+                WHERE mailbox = ANY(%s)
+                  AND job_created_at >= now() - interval '7 days'
+                GROUP BY COALESCE(contract_outcome, job_status)''',
             (scope,),
         )
         if counts_rows is None:

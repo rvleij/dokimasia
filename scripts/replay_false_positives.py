@@ -53,23 +53,114 @@ def pivot_for(case, msg, facts, verdict, previous):
     return conversation.apply_ask_escalation(pivot, verdict.asks_for)
 
 
-def verify(case, sig, decision, verdict, payment, relation, links):
+def _tool_evidence_for_mode(mode: str | None, sender_reg: str) -> dict | None:
+    if mode is None:
+        return None
+    if mode == "none":
+        return {"tools_called": [], "tool_outcomes": []}
+    if mode == "dns_only":
+        return {
+            "tools_called": ["get_passive_domain_intel"],
+            "tool_outcomes": [
+                {"tool": "get_passive_domain_intel", "status": "observed", "relevant_count": 1},
+            ],
+        }
+    if mode == "aged_domain":
+        dom = (sender_reg or "").strip().lower().rstrip(".")
+        ev: dict = {
+            "tools_called": ["get_passive_domain_intel"],
+            "tool_outcomes": [
+                {"tool": "get_passive_domain_intel", "status": "observed", "relevant_count": 1},
+            ],
+        }
+        if dom:
+            ev["domain_intel_by_domain"] = {
+                dom: {
+                    "domain": dom,
+                    "rdap": {"status": "ok", "age_days": 1200, "young": False},
+                    "ct": {"ct_status": "ok", "ct_age_days": 1200, "ct_young": False},
+                    "dns": {
+                        "status": "ok",
+                        "has_dmarc": True,
+                        "dmarc_policy": "reject",
+                        "has_mx": True,
+                        "has_spf": True,
+                    },
+                }
+            }
+        return ev
+    if mode == "correspondence":
+        return {
+            "tools_called": ["get_thread_history", "get_sender_history"],
+            "tool_outcomes": [
+                {"tool": "get_thread_history", "status": "observed", "relevant_count": 1},
+                {"tool": "get_sender_history", "status": "observed", "relevant_count": 1},
+            ],
+        }
+    raise ValueError(f"unknown grounding_mode: {mode!r}")
+
+
+def verify(
+    case,
+    sig,
+    decision,
+    verdict,
+    payment,
+    relation,
+    links,
+    *,
+    thread_pivot=None,
+    domain_relation=None,
+    attachments=None,
+    required_investigation: bool = False,
+    require_tool_grounding: bool = False,
+    grounding_mode: str | None = None,
+):
     """Compare direct and serialized worker evidence with a frozen safe second opinion."""
     from dokimasia import investigator, investigator_worker as worker
 
     proof = dict(verified=True, exact_iban_match=True, sender_domain_match=True,
                  auth_dmarc_or_dkim_pass=True, verified_url="https://example.net/", iban=case.proof)
-    common = dict(phase1_level=decision.level, phase1_verdict=verdict.verdict,
-                  inv_result=dict(verdict="safe", confidence=.99),
-                  iban_website_proof=proof if case.proof else None)
-    evidence = dict(signals=sig, payment=payment, relation=relation, links=links,
-                    bill_warning=case.bill_warning, rdap_young=case.young)
+    sender_reg = str((sig.get("facts") or {}).get("registrable_domain") or "").strip().lower()
+    tool_ev = _tool_evidence_for_mode(grounding_mode, sender_reg)
+    common: dict = dict(
+        phase1_level=decision.level,
+        phase1_verdict=verdict.verdict,
+        inv_result=dict(verdict="safe", confidence=.99),
+        iban_website_proof=proof if case.proof else None,
+        tool_evidence=tool_ev,
+    )
+    vec_params = inspect.signature(investigator.verify_evidence_contract).parameters
+    if "required_investigation" in vec_params:
+        common["required_investigation"] = bool(required_investigation)
+    if "require_tool_grounding" in vec_params:
+        common["require_tool_grounding"] = bool(require_tool_grounding)
+    evidence = dict(
+        signals=sig,
+        payment=payment,
+        relation=relation,
+        domain_relation=domain_relation,
+        links=links,
+        bill_warning=case.bill_warning,
+        rdap_young=case.young,
+    )
+    direct_extra = {}
+    if "thread_pivot" in vec_params:
+        direct_extra["thread_pivot"] = thread_pivot
     direct = investigator.verify_evidence_contract(
-        **common, **evidence, verdict_obj=verdict, link_history=case.known_links)
+        **common, **evidence, **direct_extra, verdict_obj=verdict, link_history=case.known_links,
+    )
     history = None
-    extras = {}
-    if "link_history" in inspect.signature(worker.build_job_payload).parameters:
+    extras: dict = {}
+    bjp_params = inspect.signature(worker.build_job_payload).parameters
+    if "link_history" in bjp_params:
         extras.update(link_history=case.known_links, delivery_sha256=hashlib.sha256(case.raw()).hexdigest())
+    if "thread_pivot" in bjp_params:
+        extras["thread_pivot"] = thread_pivot
+    if "attachments" in bjp_params and attachments is not None:
+        extras["attachments"] = attachments
+    if "required_investigation" in bjp_params:
+        extras["required_investigation"] = bool(required_investigation)
     payload = worker.build_job_payload(**evidence, **extras, facts=sig["facts"], auth=sig["auth"],
                                        verdict=verdict, decision=decision)
     payload = json.loads(json.dumps(payload))
@@ -90,9 +181,16 @@ def verify(case, sig, decision, verdict, payment, relation, links):
             not payload["signals"].get("inspection_incomplete")
             and payload["investigation_evidence"]["trusted_bill"]
             and investigation_evidence.configured_bill_sender(cfg, payload["facts"]["from_addr"]))
+    queued_extra = {}
+    if "thread_pivot" in vec_params:
+        queued_extra["thread_pivot"] = payload.get("thread_pivot")
     queued = investigator.verify_evidence_contract(
-        **common, **{k: payload.get(k) for k in evidence},
-        verdict_obj=worker._rehydrate_verdict(payload["verdict"]), link_history=history)
+        **common,
+        **{k: payload.get(k) for k in evidence},
+        **queued_extra,
+        verdict_obj=worker._rehydrate_verdict(payload["verdict"]),
+        link_history=history,
+    )
     return direct, queued
 
 
@@ -114,7 +212,14 @@ def inline_blockers(case, sig, decision, verdict, payment, relation, links):
     return getattr(result, "blocked_reasons", [result.blocked_reason])
 
 
-def message_row(case, brands, previous):
+def message_row(
+    case,
+    brands,
+    previous,
+    *,
+    require_tool_grounding: bool = False,
+    grounding_mode: str | None = None,
+):
     from dokimasia import bills, classify, conversation, escalation, features, investigator, policy, signals
 
     raw = case.raw()
@@ -122,6 +227,7 @@ def message_row(case, brands, previous):
     facts = features.sender_facts(msg, tuple(brands))
     body = features.body_text(msg)
     links = features.extract_links(msg, include_plain=True)
+    attachments = features.attachments_summary(msg)
     payment = bills.payment_deviation(
         bills.extract_body_ibans(body), [{"iban": case.anchor}] if case.anchor else [],
         mailbox=fixtures.MAILBOX, from_addr=facts["from_addr"], message_id=str(msg["Message-ID"]))
@@ -139,7 +245,7 @@ def message_row(case, brands, previous):
         thread_pivot=pivot, personal_contact=False, use_rspamd=True)
     sig["trusted_bill"] = case.trusted_bill
     contact = escalation.assess_contact(
-        signals=sig, verdict=verdict, body=body, links=links, attachments=[], personal_score=0,
+        signals=sig, verdict=verdict, body=body, links=links, attachments=attachments, personal_score=0,
         facts=facts, payment=payment, relation=relation, link_history=case.known_links)
     sig, decision = escalation.contact_decision(verdict, sig, contact)
     if decision.level < max(policy.ORDER[sig["floor"]], policy.ORDER[verdict.verdict]) or decision.route == "junk":
@@ -147,7 +253,20 @@ def message_row(case, brands, previous):
     gate = investigator.evaluate_doubt_gate(
         signals=sig, decision=decision, verdict=verdict, identity_ctx=identity,
         thread_pivot=pivot, payment=payment, style_sample_n=case.history)
-    direct, queued = verify(case, sig, decision, verdict, payment, relation, links)
+    direct, queued = verify(
+        case,
+        sig,
+        decision,
+        verdict,
+        payment,
+        relation,
+        links,
+        thread_pivot=pivot,
+        attachments=attachments,
+        required_investigation=bool(gate.get("required_investigation")),
+        require_tool_grounding=require_tool_grounding,
+        grounding_mode=grounding_mode,
+    )
     inline = inline_blockers(case, sig, decision, verdict, payment, relation, links)
     # Keep reason codes only. Hits and human-readable explanations may contain message fields.
     codes = sorted(sig["signal_codes"])
@@ -502,17 +621,78 @@ def summarize(rows):
                 ))
 
 
-def snapshot():
+def snapshot(*, require_tool_grounding: bool = False, grounding_mode: str | None = None):
     from dokimasia import brand_domains
 
     brands = brand_domains.load_brand_packs(("global", "de"))
     previous = {}
     rows = []
     for case in fixtures.messages():
-        rows.append(message_row(case, brands, previous))
+        rows.append(
+            message_row(
+                case,
+                brands,
+                previous,
+                require_tool_grounding=require_tool_grounding,
+                grounding_mode=grounding_mode,
+            )
+        )
         previous[case.id] = case
     rows.extend(mailbox_rows())
     return dict(summary=summarize(rows), rows=rows)
+
+
+SENSITIVITY_MODES = ("none", "dns_only", "aged_domain", "correspondence")
+AUDIT_PIVOT_CASES = (
+    "conversation/legitimate-travel/pivot",
+    "conversation/legitimate-travel/pivot-missing",
+    "conversation/legitimate-route/pivot",
+    "conversation/legitimate-route/pivot-missing",
+)
+SOFT_LOOKALIKE_BENIGN_CASES = (
+    "brand/computer-clean",
+    "brand/computer-subdomain",
+    "brand/finance-subdomain",
+)
+
+
+def sensitivity_audit(modes: tuple[str, ...] = SENSITIVITY_MODES) -> dict:
+    """Run offline grounding sensitivity checks across realistic ToolBelt outcome modes."""
+    per_mode: dict[str, dict] = {}
+    failures: list[str] = []
+    for mode in modes:
+        rep = snapshot(require_tool_grounding=True, grounding_mode=mode)
+        by_id = {r["id"]: r for r in rep["rows"]}
+        fin = rep["summary"]["final"]
+        audit_held = sum(1 for cid in AUDIT_PIVOT_CASES if by_id[cid]["final"] >= 1)
+        lookalike_cleared = sum(
+            1
+            for cid in SOFT_LOOKALIKE_BENIGN_CASES
+            if by_id[cid]["final"] == 0 and by_id[cid]["reason"] == "passive_domain_aged_corroboration"
+        )
+        if fin["harmful_misses"]["count"] != 0:
+            failures.append(f"{mode}:harmful_misses={fin['harmful_misses']['count']}")
+        if rep["summary"]["direct_worker_disagreement"]["count"] != 0:
+            failures.append(f"{mode}:direct_worker_disagreement")
+        if audit_held != len(AUDIT_PIVOT_CASES):
+            failures.append(f"{mode}:audit_pivots_held={audit_held}/{len(AUDIT_PIVOT_CASES)}")
+        if mode == "aged_domain":
+            if lookalike_cleared != len(SOFT_LOOKALIKE_BENIGN_CASES):
+                failures.append(f"{mode}:lookalike_cleared={lookalike_cleared}/{len(SOFT_LOOKALIKE_BENIGN_CASES)}")
+        else:
+            if lookalike_cleared != 0:
+                failures.append(f"{mode}:unexpected_lookalike_clear={lookalike_cleared}")
+        per_mode[mode] = {
+            "harmful_misses": fin["harmful_misses"],
+            "ambiguous_misses": fin["ambiguous_misses"],
+            "benign_warnings": fin["benign_warnings"],
+            "first_risky_caught": fin["first_risky_caught"],
+            "first_risky_missing_history": fin["first_risky_missing_history"],
+            "direct_worker_disagreement": rep["summary"]["direct_worker_disagreement"],
+            "audit_pivots_held": {"count": audit_held, "total": len(AUDIT_PIVOT_CASES)},
+            "soft_lookalike_cleared": {"count": lookalike_cleared, "total": len(SOFT_LOOKALIKE_BENIGN_CASES)},
+        }
+    return {"passed": not failures, "failures": failures, "modes": per_mode}
 
 
 # Approved reductions are restricted to individually labelled benign controls.
@@ -592,23 +772,34 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--source-root", type=Path, default=ROOT)
     source.add_argument("--compare", type=Path, nargs=2)
+    parser.add_argument("--sensitivity", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.compare:
         result = compare(*(json.loads(path.read_text()) for path in args.compare))
-    else:
-        source_root = args.source_root.resolve()
-        if not (source_root / "dokimasia" / "__init__.py").is_file():
-            parser.error("source root must contain the dokimasia package")
-        sys.path.insert(0, str(source_root))
-        result = snapshot()
-    if args.output:
-        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    # Keep case identifiers, fingerprints and per-message decisions out of CI logs.
-    if args.compare:
+        if args.output:
+            args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        # Keep case identifiers, fingerprints and per-message decisions out of CI logs.
         failures = len(result["summary"]["regressions"])
         print(json.dumps({"changed": len(result["changes"]), "regressions": failures}))
         return int(failures > 0)
+    source_root = args.source_root.resolve()
+    if not (source_root / "dokimasia" / "__init__.py").is_file():
+        parser.error("source root must contain the dokimasia package")
+    sys.path.insert(0, str(source_root))
+    if args.sensitivity:
+        audit = sensitivity_audit()
+        if args.output:
+            args.output.write_text(json.dumps(audit, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        # Keep case identifiers, fingerprints and per-message decisions out of CI logs.
+        failure_count = len(audit["failures"])
+        mode_count = len(audit["modes"])
+        print(json.dumps({"passed": failure_count == 0, "modes": mode_count, "failures": failure_count}))
+        return int(failure_count > 0)
+    result = snapshot()
+    if args.output:
+        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    # Keep case identifiers, fingerprints and per-message decisions out of CI logs.
     print(json.dumps(result["summary"]))
     return 0
 

@@ -1245,7 +1245,7 @@ def _validate_notification_text(text: str, *, portal_link: str = "") -> str:
         raise ValueError("auto-update notice failed privacy check")
     if re.search(r"\b(?:EUR|USD|GBP)\b", body) or re.search(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b", body):
         raise ValueError("auto-update notice failed privacy check")
-    if re.search(r"\b(?:PGPASSWORD|OPENAI_API_KEY|CARD_SECRET|IMAP_PW)\b", body, flags=re.I):
+    if re.search(r"\b(?:PGPASSWORD|OPENAI_API_KEY|ANTHROPIC_API_KEY|CARD_SECRET|IMAP_PW)\b", body, flags=re.I):
         raise ValueError("auto-update notice failed secret hygiene check")
     for url in re.findall(r"https?://\S+", body, flags=re.I):
         if not portal_link or url != portal_link:

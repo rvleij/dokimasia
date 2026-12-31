@@ -84,12 +84,18 @@ class Phase1OptionBContractTests(unittest.TestCase):
         self.assertEqual((r_no_auth["outcome"], r_no_auth["reason"]), ("soft_clear", "grounded_ai_clear"))
         self.assertIn("grounded_ai_success", r_no_auth["evidence_routes"])
 
-        # 2. Single personal_data ask (e.g. HR/support/medical) with clean auth and no reply redirect
-        r_pd = _contract(verdict_obj=classify.Verdict(verdict="review", category="correspondence", asks_for={"personal_data": True}))
+        # 2. Single personal_data ask from a corroborated two-way contact with clean auth and no reply redirect
+        r_pd = _contract(
+            verdict_obj=classify.Verdict(verdict="review", category="correspondence", asks_for={"personal_data": True}),
+            relation={"in_n": 2, "out_n": 1, "in_junk": 0},
+        )
         self.assertEqual((r_pd["outcome"], r_pd["reason"]), ("soft_clear", "grounded_ai_clear"))
 
-        # 3. Single off_channel ask alone (no sensitive data/payment/credentials)
-        r_off = _contract(verdict_obj=classify.Verdict(verdict="review", category="correspondence", asks_for={"off_channel": True}))
+        # 3. Single off_channel ask alone from a corroborated two-way contact (no sensitive data/payment/credentials)
+        r_off = _contract(
+            verdict_obj=classify.Verdict(verdict="review", category="correspondence", asks_for={"off_channel": True}),
+            relation={"in_n": 2, "out_n": 1, "in_junk": 0},
+        )
         self.assertEqual((r_off["outcome"], r_off["reason"]), ("soft_clear", "grounded_ai_clear"))
 
         # 4. Authenticated business bill (DKIM+DMARC pass, non-freemail, no IBAN/link issues)
@@ -207,6 +213,7 @@ class Phase1OptionBContractTests(unittest.TestCase):
         # Empty tools_called (Investigator returned final on turn 1 without checking any tool) -> blocked.
         r_empty = _contract(
             verdict_obj=classify.Verdict(verdict="review", category="correspondence", asks_for={"off_channel": True}),
+            relation={"in_n": 2, "out_n": 1, "in_junk": 0},
             tool_evidence={"tools_called": []},
         )
         self.assertEqual(r_empty["outcome"], "keep_human")
@@ -215,14 +222,16 @@ class Phase1OptionBContractTests(unittest.TestCase):
         # Advisory-only A2A call does not satisfy grounding on its own.
         r_a2a = _contract(
             verdict_obj=classify.Verdict(verdict="review", category="correspondence", asks_for={"off_channel": True}),
+            relation={"in_n": 2, "out_n": 1, "in_junk": 0},
             tool_evidence={"tools_called": ["ask_external_agent"]},
         )
         self.assertEqual(r_a2a["outcome"], "keep_human")
         self.assertIn("grounded_ai_unavailable", r_a2a["evidence_routes"])
 
-        # Calling a real read-only grounding tool satisfies Contract 4.
+        # Calling a real read-only correspondence grounding tool satisfies Contract 4 for a corroborated contact.
         r_grounded = _contract(
             verdict_obj=classify.Verdict(verdict="review", category="correspondence", asks_for={"off_channel": True}),
+            relation={"in_n": 2, "out_n": 1, "in_junk": 0},
             tool_evidence={"tools_called": ["get_sender_history"]},
         )
         self.assertEqual(r_grounded["outcome"], "soft_clear")

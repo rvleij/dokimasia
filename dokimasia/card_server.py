@@ -1548,7 +1548,7 @@ class CardHandler(BaseHTTPRequestHandler):
         selected = ''
         if decision_id is None and query.startswith('weergave='):
             try:
-                pairs = urllib.parse.parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=6)
+                pairs = urllib.parse.parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8)
                 filters = dict(pairs)
                 view = filters.get('weergave', '')
                 selected = filters.get('mailbox', '')
@@ -1632,13 +1632,25 @@ class CardHandler(BaseHTTPRequestHandler):
                     verdict = filters.get('oordeel', '')
                     q = filters.get('q', '')
                     number = filters.get('pagina', '0')
-                    if (set(filters) - {'weergave', 'mailbox', 'oordeel', 'q', 'pagina'}
+                    toon = filters.get('toon', '')
+                    if (set(filters) - {'weergave', 'mailbox', 'oordeel', 'q', 'pagina', 'toon'}
                             or verdict not in portal_read.VERDICT_FILTER_VALUES
+                            or (toon and toon not in portal_read.PORTAL_PAGE_LIMIT_STRS)
                             or len(q) > 80 or not re.fullmatch('[0-9]{1,5}', number)):
                         return self._respond(404, '')
+                    limit = int(toon) if toon else portal_read.MAIL_STREAM_DEFAULT_LIMIT
                     with contextlib.closing(server.store_factory()) as conn:
-                        data = portal_read.mail_stream(conn, scoped, verdict=verdict, query=q, offset=50 * int(number))
-                    return self._respond(200, portal_pages.mail_stream(data, labels, selected, verdict=verdict, query=q, page_num=int(number)))
+                        data = portal_read.mail_stream(
+                            conn, scoped, verdict=verdict, query=q,
+                            offset=limit * int(number), limit=limit,
+                        )
+                    return self._respond(
+                        200,
+                        portal_pages.mail_stream(
+                            data, labels, selected,
+                            verdict=verdict, query=q, page_num=int(number), limit=limit,
+                        ),
+                    )
                 if view == 'mail':
                     uv = filters.get('uv', '')
                     uid = filters.get('uid', '')
@@ -1659,14 +1671,20 @@ class CardHandler(BaseHTTPRequestHandler):
                     kind = filters.get('soort', '')
                     q = filters.get('q', '')
                     number = filters.get('pagina', '0')
+                    toon = filters.get('toon', '')
                     melding = filters.get('melding', '')
-                    if (set(filters) - {'weergave', 'mailbox', 'soort', 'q', 'pagina', 'melding'}
+                    if (set(filters) - {'weergave', 'mailbox', 'soort', 'q', 'pagina', 'toon', 'melding'}
                             or kind not in portal_read.KIND_FILTER_VALUES
+                            or (toon and toon not in portal_read.PORTAL_PAGE_LIMIT_STRS)
                             or (melding and melding not in (self.CATCHUP_NOTICES | self.WRITE_POLICY_NOTICES))
                             or len(q) > 80 or not re.fullmatch('[0-9]{1,5}', number)):
                         return self._respond(404, '')
+                    limit = int(toon) if toon else portal_read.LEARNING_DEFAULT_LIMIT
                     with contextlib.closing(server.store_factory()) as conn:
-                        data = portal_read.learning_overview(conn, scoped, query=q, kind=kind, offset=40 * int(number))
+                        data = portal_read.learning_overview(
+                            conn, scoped, query=q, kind=kind,
+                            offset=limit * int(number), limit=limit,
+                        )
                     leren_headers = ()
                     csrf_token = None
                     writable_addrs: set[str] = set()
@@ -1689,7 +1707,7 @@ class CardHandler(BaseHTTPRequestHandler):
                     return self._respond(
                         200,
                         portal_pages.learning(
-                            data, labels, selected, query=q, kind=kind, page_num=int(number),
+                            data, labels, selected, query=q, kind=kind, page_num=int(number), limit=limit,
                             writable_mailboxes=writable_addrs,
                             write_manageable_mailboxes=write_manageable_addrs,
                             csrf_token=csrf_token,
@@ -1707,17 +1725,23 @@ class CardHandler(BaseHTTPRequestHandler):
                     tab = filters.get('tab', '')
                     outcome = filters.get('uitkomst', '')
                     number = filters.get('pagina', '0')
+                    toon = filters.get('toon', '')
                     notice = filters.get('melding', '')
-                    if (set(filters) - {'weergave', 'mailbox', 'tab', 'uitkomst', 'pagina', 'melding'}
+                    if (set(filters) - {'weergave', 'mailbox', 'tab', 'uitkomst', 'pagina', 'toon', 'melding'}
                             or tab not in ('', 'ai', 'iban')
-                            or (tab == 'iban' and ('uitkomst' in filters or 'pagina' in filters))
+                            or (tab == 'iban' and ('uitkomst' in filters or 'pagina' in filters or 'toon' in filters))
+                            or (toon and toon not in portal_read.PORTAL_PAGE_LIMIT_STRS)
                             or outcome not in portal_read.INVESTIGATOR_OUTCOME_FILTERS
                             or not re.fullmatch('[0-9]{1,5}', number)
                             or notice not in ('', 'anchored', 'dismissed', 'flagged',
                                               'already_resolved', 'not_found', 'invalid_iban')):
                         return self._respond(404, '')
+                    limit = int(toon) if toon else portal_read.INVESTIGATED_DEFAULT_LIMIT
                     with contextlib.closing(server.store_factory()) as conn:
-                        data = portal_read.investigated_overview(conn, scoped, outcome=outcome, offset=40 * int(number))
+                        data = portal_read.investigated_overview(
+                            conn, scoped, outcome=outcome,
+                            offset=limit * int(number), limit=limit,
+                        )
                     answer_labels = acl.mailboxes(principal, Permission.ANSWER_DECISIONS)
                     writable = self._portal_writable() and bool(
                         answer_labels and any(lbl in answer_labels for lbl in scoped)
@@ -1734,7 +1758,7 @@ class CardHandler(BaseHTTPRequestHandler):
                             resp_headers = (('Set-Cookie', decision_csrf.cookie_header(csrf_token, secure=secure)),)
                     body = portal_pages.investigated(
                         data, labels, selected, subtab=('iban' if tab == 'iban' else 'ai'),
-                        outcome=outcome, page_num=int(number),
+                        outcome=outcome, page_num=int(number), limit=limit,
                         csrf_token=csrf_token, writable=writable,
                         writable_mailboxes=frozenset(portal_read._scope(answer_labels)) if writable else frozenset(),
                         notice=notice,

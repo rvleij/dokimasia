@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.26] — Sharper Investigation Grounding, Native Anthropic Claude Support, Smarter Stage-2 Queues & Faster Portal Overviews
+
+[Release notes](docs/releases/v2026.12.26.md) · [Upgrade guide](docs/updating.md)
+
+Standard in-place upgrade from `v2026.12.25` (Docker Compose >= 2.24.0; includes idempotent SQL migration `036-portal-overview-performance.sql`). Includes 6 pull requests (linked in the release notes). Final release of 2026 — thank you to everyone for your feedback, support, and contributions, and Happy New Year!
+
+### Detection Hardening, Link Recovery & Round-2 Newsletter Reassessment
+
+- **Cross-domain reply-route hardening & correspondence-only grounding:** Added `cross_domain_reply_to` detection, required correspondence-backed tool grounding (`_CORRESPONDENCE_GROUNDING_TOOLS`) rather than bare DNS lookups for clearing identity/route warnings, enforced blinded Round-2 handoffs (`round_handoff.py`), added Step-N evidence nudges, allowed Stage-2 clearance of `off_channel_sensitive_ask` callbacks on verified user-initiated `Sent` threads without credential/payment asks, and added a 4-mode grounding sensitivity audit (`scripts/replay_false_positives.py --sensitivity`).
+- **Link-heavy message recovery & attachment precision:** Reconstructed verified transient link and intake `link_history` evidence in Stage 2 for link-heavy emails with up to `500` links (`features.LINK_SCAN_LIMIT = 500`, `investigation_evidence.py`) beyond the 25-link snapshot cap, added `has_any_attachment(msg)` (including `message/rfc822` encapsulated attachments) and `eff_has_attachments` so inline CID logos do not skew attachment cues, and aligned `host_matches_sender_or_brand()`, `max_links`, and `card_intents` parity.
+- **Narrow Round-2 newsletter payment reassessment & deferred-learning hygiene:** Added `[mailbox_profile].newsletter_payment_reassessment` (`enabled` | `shadow` | `disabled`, default `enabled`) with strict deterministic gating (`asks_for_complete`, `_non_bill_payment_links_clean`, zero IBAN/invoice/attachment/payment-portal demands) for promotional newsletters misclassified as payment requests, and filtered Stage-2-cleared disputed asks (`disputed_asks_cleared`) when committing deferred thread turns and sender baselines (`_commit_deferred_thread_turn`, `_commit_deferred_learning`) while keeping Stage-1 audit records immutable.
+
+### Native Anthropic Messages API Support
+
+- **Pure-stdlib `/v1/messages` transport (`dokimasia/llm_transport.py`):** Added native Anthropic Messages API support across Stage 1 (`[llm]`), Stage 2 (`[investigator_llm]`), `call_structured`, `second_opinion`, and `ops` relation labeling with zero new third-party dependencies, `api_format = "auto" | "openai" | "anthropic"`, automatic prompt caching (`cache_control: {"type": "ephemeral"}`), `temperature = "omit"` support, thinking-block skipping, `max_tokens` retry handling, fail-closed refusal handling, and cache-token usage accounting (standard Console API keys only; OAuth/subscription auth excluded).
+- **Secret isolation & docs:** Kept `ANTHROPIC_API_KEY` isolated to worker containers (`dokimasia/service_env.py`), added redaction in `dokimasia/auto_update.py`, registered `dokimasia/llm_transport.py` in `dokimasia/integrity.py`, and documented Anthropic and mixed-provider setups in `docs/llm-providers.md`, `.env.example`, `docs/getting-started.md`, and `config/mailbox.example.toml`.
+
+### Stage-2 Queue Lifecycle & Portal Overview Performance
+
+- **Liveness-aware holds, priority queue & optional concurrency:** Updated `expire_stale_held_jobs` to respect active worker leases and live/catch-up progress while still failing closed with fallback alerts when stalled, prioritized human-requested and live mail ahead of historical catch-up in `claim_next_job`, added catch-up backpressure (`pending_job_count >= max(8, concurrency * 4)`), and added optional per-mailbox read-only Stage-2 worker concurrency (`[investigator_llm].concurrency = 1..4`, default `1`) while preserving single-writer IMAP mutations.
+- **Migration `036` Portal indexes, narrow views & progressive pagination (`036-portal-overview-performance.sql`):** Added 12 composite/partial PostgreSQL indexes, recreated `flag_dashboard` with an index-friendly pre-filter, added 4 narrow least-privilege views (`portal_mail_stream_light`, `portal_investigator_outcomes`, `portal_mail_ocr_events`, `portal_mail_signals_light`) with per-mailbox `LATERAL` Top-N pagination and fail-open fallbacks, lowered initial list size to `20` on Mail Stream / Senders & Learning / Investigated, and added localized **Show more** (`20` / `50` / `100`) controls and off-screen `content-visibility: auto`.
+
+---
+
 ## [2026.12.25] — Brand Packs v2, Exact Phishing URL Matching & Field Detection Precision
 
 [Release notes](docs/releases/v2026.12.25.md) · [Upgrade guide](docs/updating.md)

@@ -3479,11 +3479,55 @@ def extract_ordered_content_links(
     return found
 
 
+def resolve_brand_ownership_registry(ownership_sets=None):
+    """Resolve an optional ownership mapping/registry into a BrandRegistry instance."""
+    from .brand_domains import BUILTIN_REGISTRY, BrandRegistry, resolve_brand_registry
+    if isinstance(ownership_sets, BrandRegistry):
+        return ownership_sets
+    if ownership_sets is None:
+        return BUILTIN_REGISTRY
+    if isinstance(ownership_sets, dict):
+        return resolve_brand_registry(tuple(ownership_sets.keys()), ownership_sets)
+    return BrandRegistry()
+
+
+def host_matches_sender_or_brand(
+    host: str,
+    *,
+    from_domain: str = "",
+    from_reg: str = "",
+    sender_owners: set[str] | frozenset[str] | None = None,
+    ownership_sets=None,
+) -> bool:
+    """Return True when `host` shares the sender's tenant registrable domain or exclusive brand owner."""
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    h_reg = tenant_registrable_domain(h) or h
+    eff_from_host = (from_domain or "").strip().lower().rstrip(".")
+    eff_from_reg = (from_reg or "").strip().lower().rstrip(".") or (
+        tenant_registrable_domain(eff_from_host) if eff_from_host else ""
+    )
+    if eff_from_reg and h_reg == eff_from_reg:
+        return True
+    active_reg = resolve_brand_ownership_registry(ownership_sets)
+    eff_owners = (
+        sender_owners
+        if sender_owners is not None
+        else (active_reg.owners(eff_from_host or eff_from_reg, exclusive=True) if (eff_from_host or eff_from_reg) else set())
+    )
+    if not eff_owners:
+        return False
+    h_owners = active_reg.owners(h, exclusive=True)
+    return bool(h_owners and (eff_owners & h_owners))
+
+
 def summarize_link_roles(
     links: list[dict],
     *,
     from_domain: str = "",
     ownership_sets=None,
+    max_links: int = 50,
 ) -> dict:
     """Compact factual ordered URL-level role & destination breakdown (zero raw URLs/paths/PII).
 
@@ -3494,25 +3538,17 @@ def summarize_link_roles(
     """
     from_host = (from_domain or "").strip().lower().rstrip(".")
     from_reg = tenant_registrable_domain(from_host)
-    from .brand_domains import BUILTIN_REGISTRY, BrandRegistry, resolve_brand_registry
-    if isinstance(ownership_sets, BrandRegistry):
-        active_reg = ownership_sets
-    elif ownership_sets is None:
-        active_reg = BUILTIN_REGISTRY
-    elif isinstance(ownership_sets, dict):
-        active_reg = resolve_brand_registry(tuple(ownership_sets.keys()), ownership_sets)
-    else:
-        active_reg = BrandRegistry()
-
+    active_reg = resolve_brand_ownership_registry(ownership_sets)
     sender_owners = active_reg.owners(from_host, exclusive=True) if from_host else set()
 
     def _same_brand(h: str, h_reg: str) -> bool:
-        if from_reg and h_reg == from_reg:
-            return True
-        if not sender_owners:
-            return False
-        h_owners = active_reg.owners(h, exclusive=True)
-        return bool(h_owners and (sender_owners & h_owners))
+        return host_matches_sender_or_brand(
+            h,
+            from_domain=from_host,
+            from_reg=from_reg,
+            sender_owners=sender_owners,
+            ownership_sets=active_reg,
+        )
 
     def _domains_share_brand(d1: str, d2: str) -> bool:
         if not d1 or not d2:
@@ -3541,7 +3577,8 @@ def summarize_link_roles(
     # Recorded in document order before deduplication; footer links excluded from split sequence.
     ordered_content_seq: list[tuple[str, str]] = []
 
-    for pos, link in enumerate((links or ())[:50]):
+    cap = max(1, int(max_links)) if isinstance(max_links, int) and not isinstance(max_links, bool) else 50
+    for pos, link in enumerate((links or ())[:cap]):
         if not isinstance(link, dict):
             continue
         href = str(link.get("href") or "").strip()
@@ -4331,6 +4368,44 @@ def attachments_summary(msg: EmailMessage, limit: int = 10) -> list[str]:
         if len(out) >= limit:
             break
     return out
+
+
+_INLINE_CID_RASTER_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+_BODY_AND_SIG_TYPES = frozenset({
+    "text/plain",
+    "text/html",
+    "application/pgp-signature",
+    "application/pkcs7-signature",
+    "application/x-pkcs7-signature",
+})
+
+
+def has_any_attachment(msg: EmailMessage) -> bool:
+    """True when ANY MIME part is a real attachment (including unnamed attachments).
+
+    Catches unnamed MIME attachments (e.g. an unnamed application/pdf or octet-stream part),
+    SVGs, calendar invites, non-CID images, and every part with Content-Disposition: attachment.
+    Pure inline CID raster logos (`image/png|jpeg|gif|webp` carrying a `Content-ID` header and
+    disposition != `attachment`, even if decorated with a `filename` like `logo.png`) are ignored
+    so standard newsletter inline logos do not falsely trigger attachment presence.
+    """
+    if msg is None:
+        return True
+    for part in msg.walk():
+        if part.get_content_maintype() == "multipart":
+            continue
+        ctype = (part.get_content_type() or "").strip().lower()
+        disp = (part.get_content_disposition() or "").strip().lower()
+        has_cid = bool((part.get("Content-ID") or "").strip())
+        if ctype in _INLINE_CID_RASTER_TYPES and has_cid and disp != "attachment":
+            continue
+        if disp == "attachment":
+            return True
+        if part.get_filename():
+            return True
+        if ctype not in _BODY_AND_SIG_TYPES:
+            return True
+    return False
 
 
 def link_hosts(msg: EmailMessage, max_links: int = 25) -> list[str]:

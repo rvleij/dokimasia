@@ -566,17 +566,45 @@ def _database_status(conn, allowed_labels) -> tuple[dict, list[dict]]:
 
         stream_by_mb: dict[str, dict] = {}
         if scope:
+            scope = list(dict.fromkeys(scope))
             cutoff = int(time.time()) - 86400
-            srows = _safe_query(
-                cur,
-                """SELECT mailbox,
-                          count(*) FILTER (WHERE first_seen >= %s)::int AS count_24h,
-                          max(first_seen) AS last_seen
-                   FROM portal_mail_stream
-                   WHERE mailbox = ANY(%s)
-                   GROUP BY mailbox""",
-                (cutoff, scope),
+            has_light_rows = _safe_query(
+                cur, "SELECT to_regclass('portal_mail_stream_light') IS NOT NULL AS ok"
             )
+            srows = None
+            if has_light_rows and has_light_rows[0].get("ok"):
+                srows = _safe_query(
+                    cur,
+                    """SELECT s.mb AS mailbox,
+                              COALESCE(c.count_24h, 0)::int AS count_24h,
+                              l.last_seen
+                       FROM unnest(%s::text[]) AS s(mb)
+                       LEFT JOIN LATERAL (
+                           SELECT count(*)::int AS count_24h
+                           FROM portal_mail_stream_light ms
+                           WHERE ms.mailbox = s.mb AND ms.first_seen >= %s
+                       ) c ON true
+                       LEFT JOIN LATERAL (
+                           SELECT ms.first_seen AS last_seen
+                           FROM portal_mail_stream_light ms
+                           WHERE ms.mailbox = s.mb
+                           ORDER BY ms.first_seen DESC, ms.uid DESC
+                           LIMIT 1
+                       ) l ON true
+                       WHERE c.count_24h > 0 OR l.last_seen IS NOT NULL""",
+                    (scope, cutoff),
+                )
+            if srows is None:
+                srows = _safe_query(
+                    cur,
+                    """SELECT mailbox,
+                              count(*) FILTER (WHERE first_seen >= %s)::int AS count_24h,
+                              max(first_seen) AS last_seen
+                       FROM portal_mail_stream
+                       WHERE mailbox = ANY(%s)
+                       GROUP BY mailbox""",
+                    (cutoff, scope),
+                )
             for row in (srows or ()):
                 stream_by_mb[str(row["mailbox"])] = {
                     "count_24h": int(row["count_24h"] or 0),

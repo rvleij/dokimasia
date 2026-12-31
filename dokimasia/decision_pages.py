@@ -127,7 +127,7 @@ details.row-details>summary{display:inline-flex;align-items:center;gap:.35rem;mi
 .dashboard-grid{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:0 1rem}
 .two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 1rem}
 .rows{padding:0;list-style:none;margin:.2rem 0}.rows li+li,.rows article+article{border-top:1px solid var(--border)}
-.rows li,.rows article{content-visibility:auto;contain-intrinsic-size:auto 72px}
+.rows li:nth-child(n+11),.rows article:nth-child(n+11){content-visibility:auto;contain-intrinsic-size:auto 4.5rem}
 .row{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:.2rem .8rem;min-height:44px;padding:.6rem .25rem;text-decoration:none;color:var(--text)}
 a.row:hover{background:var(--surface-2);border-radius:.45rem}
 a.row bdi{color:var(--accent)}
@@ -170,7 +170,9 @@ td{padding:.5rem .55rem;border-bottom:1px solid var(--border);vertical-align:top
 .bar-fill{height:100%;background:var(--accent);border-radius:999px}
 .bar-fill.ok{background:#1d8348}.bar-fill.warn{background:#d97706}.bar-fill.risk{background:#c0392b}
 .choice-guide{margin:.35rem 0 .75rem;color:var(--muted)}
-.pager{display:flex;gap:.6rem;margin-top:.85rem}
+.pager{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;margin-top:.85rem}
+.pager-more{border:1px solid var(--border-strong);background:var(--surface);color:var(--accent);font-weight:650;text-decoration:none;transition:background-color .14s ease,border-color .14s ease}
+.pager-more:hover{background:var(--accent-soft);border-color:var(--accent);color:var(--accent-hover)}
 .receipt-actions{display:flex;flex-wrap:wrap;gap:.45rem;margin-top:.45rem}
 .receipt-actions form{margin:0}
 .btn-sm{display:inline-flex;align-items:center;min-height:36px;padding:.25rem .7rem;border-radius:.45rem;font:inherit;font-size:.86rem;font-weight:650;cursor:pointer;border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text)}
@@ -245,7 +247,7 @@ details.audit-drawer[open]>summary::after{transform:rotate(90deg)}
 .sub-tabs a[aria-current] .sub-tab-count{background:#ffffff30;color:#fff}
 .hub-subtitle{margin:0 0 .95rem;font-size:.9rem;color:var(--muted)}
 .section-head{display:flex;align-items:baseline;justify-content:space-between;gap:.5rem 1rem;flex-wrap:wrap;margin:0 0 .65rem}
-.section-head h2{margin:0}
+.section-head h2,.section-head h3{margin:0}
 .section-link{font-size:.86rem;font-weight:650;text-decoration:none;white-space:nowrap}
 .section-link:hover{text-decoration:underline}
 a.badge-link{text-decoration:none;transition:filter .14s ease}

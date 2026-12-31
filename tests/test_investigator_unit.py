@@ -1754,6 +1754,7 @@ class RunInvestigationLoopTests(unittest.TestCase):
         ])
         res = investigator.run_investigation(
             **self._base_kwargs(
+                cfg=_make_cfg(max_steps=3, wall_clock_s=10.0),
                 transport=lambda messages, llm_cfg: next(turns),
                 domain_relation={"dom": "partner.example", "in_n": 10, "in_junk": 0},
             )
@@ -1845,7 +1846,7 @@ class RunInvestigationLoopTests(unittest.TestCase):
 
         # Reasoning models with temperature=None (omit) MUST keep temperature=None on retries.
         import dataclasses
-        base_cfg = _make_cfg(max_steps=4, wall_clock_s=10.0)
+        base_cfg = _make_cfg(max_steps=3, wall_clock_s=10.0)
         omit_cfg = dataclasses.replace(
             base_cfg,
             llm=dataclasses.replace(base_cfg.llm, model="reasoning-model", temperature=None),

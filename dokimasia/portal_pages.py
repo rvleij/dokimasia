@@ -357,7 +357,59 @@ def _short_measured_line(measured: dict | None) -> str:
     return ' · '.join(bits[:4]) if bits else i18n.t('portal.measured.standard')
 
 
-def mail_stream(data: dict, labels, selected: str, *, verdict: str = '', query: str = '', page_num: int = 0) -> str:
+def _range_meta(page_num: int, limit: int, count: int) -> str:
+    from . import i18n
+    if count <= 0:
+        return ''
+    start = page_num * limit + 1
+    end = page_num * limit + count
+    return f'<span class="row-meta">{escape(i18n.t("portal.list.showing", start=start, end=end))}</span>'
+
+
+def _pager_nav(
+    *,
+    weergave: str,
+    selected: str,
+    page_num: int,
+    limit: int,
+    default_limit: int,
+    has_more: bool,
+    prev_label: str,
+    next_label: str,
+    aria_label: str,
+    **extra,
+) -> str:
+    from . import i18n
+    toon_param = str(limit) if limit != default_limit else ''
+    pager: list[str] = []
+    if page_num > 0:
+        prev_href = dp._url(
+            '/', weergave=weergave, mailbox=selected,
+            pagina=str(page_num - 1), toon=toon_param, **extra,
+        )
+        pager.append(f'<a class="tap" href="{prev_href}">{escape(prev_label)}</a>')
+    if page_num == 0 and has_more and limit < 100:
+        next_limit = 50 if limit < 50 else 100
+        more_href = dp._url(
+            '/', weergave=weergave, mailbox=selected,
+            toon=str(next_limit), **extra,
+        )
+        pager.append(
+            f'<a class="tap pager-more" href="{more_href}">'
+            f'{escape(i18n.t("portal.list.show_more", n=next_limit))}</a>'
+        )
+    if has_more:
+        next_href = dp._url(
+            '/', weergave=weergave, mailbox=selected,
+            pagina=str(page_num + 1), toon=toon_param, **extra,
+        )
+        pager.append(f'<a class="tap" href="{next_href}">{escape(next_label)}</a>')
+    if not pager:
+        return ''
+    return f'<nav class="pager" aria-label="{escape(aria_label)}">' + ''.join(pager) + '</nav>'
+
+
+def mail_stream(data: dict, labels, selected: str, *, verdict: str = '', query: str = '', page_num: int = 0, limit: int = 20) -> str:
     from . import i18n
     title = i18n.t('portal.stream.title')
     content = [_mailbox_switcher(labels, selected, weergave='mailstroom', oordeel=verdict, q=query)]
@@ -434,16 +486,27 @@ def mail_stream(data: dict, labels, selected: str, *, verdict: str = '', query: 
                 f'<span>{escape(summary_txt)}{dec_link}</span></div>'
                 '</div></li>'
             )
-        content.append(f'<section class="panel"><h2>{escape(i18n.t("portal.stream.heading"))}</h2>'
-                       '<ul class="rows">' + ''.join(items) + '</ul></section>')
+        content.append(
+            f'<section class="panel"><div class="section-head"><h2>{escape(i18n.t("portal.stream.heading"))}</h2>'
+            f'{_range_meta(page_num, limit, len(rows))}</div>'
+            '<ul class="rows">' + ''.join(items) + '</ul></section>'
+        )
 
-    pager = []
-    if page_num > 0:
-        pager.append(f'<a class="tap" href="{dp._url("/", weergave="mailstroom", mailbox=selected, oordeel=verdict, q=query, pagina=str(page_num - 1))}">{escape(i18n.t("portal.stream.newer"))}</a>')
-    if data.get('has_more'):
-        pager.append(f'<a class="tap" href="{dp._url("/", weergave="mailstroom", mailbox=selected, oordeel=verdict, q=query, pagina=str(page_num + 1))}">{escape(i18n.t("portal.stream.older"))}</a>')
-    if pager:
-        content.append(f'<nav class="pager" aria-label="{escape(i18n.t("portal.stream.pager_aria"))}">' + ''.join(pager) + '</nav>')
+    pager_html = _pager_nav(
+        weergave='mailstroom',
+        selected=selected,
+        page_num=page_num,
+        limit=limit,
+        default_limit=20,
+        has_more=bool(data.get('has_more')),
+        prev_label=i18n.t('portal.stream.newer'),
+        next_label=i18n.t('portal.stream.older'),
+        aria_label=i18n.t('portal.stream.pager_aria'),
+        oordeel=verdict,
+        q=query,
+    )
+    if pager_html:
+        content.append(pager_html)
 
     return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='mailstroom')
 
@@ -802,6 +865,7 @@ def learning(
     query: str = '',
     kind: str = '',
     page_num: int = 0,
+    limit: int = 20,
     writable_mailboxes=(),
     write_manageable_mailboxes=None,
     csrf_token: str | None = None,
@@ -1166,7 +1230,8 @@ def learning(
                 f'<td>{last}</td></tr>'
             )
         content.append(
-            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.heading"))}</h3>'
+            f'<section class="panel"><div class="section-head"><h3>{escape(i18n.t("portal.learning.heading"))}</h3>'
+            f'{_range_meta(page_num, limit, len(contacts))}</div>'
             '<div class="table-wrap"><table><thead><tr>'
             f'<th>{escape(i18n.t("portal.learning.col.sender"))}</th>'
             f'<th>{escape(i18n.t("portal.learning.col.label"))}</th>'
@@ -1175,13 +1240,21 @@ def learning(
             f'<th>{escape(i18n.t("portal.learning.col.last_seen"))}</th>'
             '</tr></thead><tbody>' + ''.join(rows_html) + '</tbody></table></div></section>'
         )
-        pager = []
-        if page_num > 0:
-            pager.append(f'<a class="tap" href="{dp._url("/", weergave="leren", mailbox=selected, soort=kind, q=query, pagina=str(page_num - 1))}">{escape(i18n.t("portal.learning.prev"))}</a>')
-        if data.get('has_more_contacts'):
-            pager.append(f'<a class="tap" href="{dp._url("/", weergave="leren", mailbox=selected, soort=kind, q=query, pagina=str(page_num + 1))}">{escape(i18n.t("portal.learning.next"))}</a>')
-        if pager:
-            content.append(f'<nav class="pager" aria-label="{escape(i18n.t("portal.learning.pager_aria"))}">' + ''.join(pager) + '</nav>')
+        pager_html = _pager_nav(
+            weergave='leren',
+            selected=selected,
+            page_num=page_num,
+            limit=limit,
+            default_limit=20,
+            has_more=bool(data.get('has_more_contacts')),
+            prev_label=i18n.t('portal.learning.prev'),
+            next_label=i18n.t('portal.learning.next'),
+            aria_label=i18n.t('portal.learning.pager_aria'),
+            soort=kind,
+            q=query,
+        )
+        if pager_html:
+            content.append(pager_html)
 
     # Group 3 (#approvals): Payment anchors, Approved link hosts & Approved sister domains
     content.append(f'<h2 class="section-group-head" id="approvals">{escape(i18n.t("portal.learning.group.approvals"))}</h2>')
@@ -2293,6 +2366,7 @@ def investigated(
     subtab: str = 'ai',
     outcome: str = '',
     page_num: int = 0,
+    limit: int = 20,
     csrf_token: str = '',
     writable: bool = False,
     writable_mailboxes=None,
@@ -2476,26 +2550,25 @@ def investigated(
                 + '</div></li>'
             )
         content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("portal.investigated.runs_heading"))}</h2>'
+            f'<section class="panel"><div class="section-head"><h2>{escape(i18n.t("portal.investigated.runs_heading"))}</h2>'
+            f'{_range_meta(page_num, limit, len(runs))}</div>'
             '<ul class="rows">' + ''.join(run_items) + '</ul></section>'
         )
 
-    pager = []
-    if page_num > 0:
-        pager.append(
-            f'<a class="tap" href="{dp._url("/", weergave="onderzocht", mailbox=selected, uitkomst=outcome, pagina=str(page_num - 1))}">'
-            f'{escape(i18n.t("portal.stream.newer"))}</a>'
-        )
-    if data.get('has_more'):
-        pager.append(
-            f'<a class="tap" href="{dp._url("/", weergave="onderzocht", mailbox=selected, uitkomst=outcome, pagina=str(page_num + 1))}">'
-            f'{escape(i18n.t("portal.stream.older"))}</a>'
-        )
-    if pager:
-        content.append(
-            f'<nav class="pager" aria-label="{escape(i18n.t("portal.investigated.pager_aria"))}">'
-            + ''.join(pager) + '</nav>'
-        )
+    pager_html = _pager_nav(
+        weergave='onderzocht',
+        selected=selected,
+        page_num=page_num,
+        limit=limit,
+        default_limit=20,
+        has_more=bool(data.get('has_more')),
+        prev_label=i18n.t('portal.stream.newer'),
+        next_label=i18n.t('portal.stream.older'),
+        aria_label=i18n.t('portal.investigated.pager_aria'),
+        uitkomst=outcome,
+    )
+    if pager_html:
+        content.append(pager_html)
 
     return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='onderzocht')
 

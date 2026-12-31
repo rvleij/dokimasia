@@ -46,7 +46,7 @@ docker run --rm -it --entrypoint python --user "$(id -u):$(id -g)" \
   ghcr.io/rvleij/dokimasia:latest -m dokimasia.init_cli
 ```
 
-Fill in your real `DOKIMASIA_IMAP_PW_PRIMARY` and `OPENAI_API_KEY` inside `.env`.
+Fill in your real `DOKIMASIA_IMAP_PW_PRIMARY` and your LLM API key (e.g. `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`) inside `.env`.
 
 ### Manual Setup (Alternative)
 
@@ -58,7 +58,7 @@ cp config/mailbox.example.toml config/mailboxes/primary.toml && chmod 644 config
 ```
 
 Update all three files before starting:
-1. **`.env`**: replace every placeholder (`POSTGRES_PASSWORD`/`PGPASSWORD`, `DOKIMASIA_{CARDS,WORKER,OPS,MONITOR,BACKUP}_PGPASSWORD`, `DOKIMASIA_CARD_SECRET`, `DOKIMASIA_PORTAL_SESSION_SECRET`, `DOKIMASIA_IMAP_PW_PRIMARY`, `OPENAI_API_KEY`), set `DOKIMASIA_EGRESS_TOKEN_{WORKER,OPS,WATCHDOG,ADMIN}` (`openssl rand -hex 24` each), and generate a colon-delimited `scrypt` hash for `DOKIMASIA_PORTAL_PW_ADMIN`:
+1. **`.env`**: replace every placeholder (`POSTGRES_PASSWORD`/`PGPASSWORD`, `DOKIMASIA_{CARDS,WORKER,OPS,MONITOR,BACKUP}_PGPASSWORD`, `DOKIMASIA_CARD_SECRET`, `DOKIMASIA_PORTAL_SESSION_SECRET`, `DOKIMASIA_IMAP_PW_PRIMARY`, and your LLM key such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`), set `DOKIMASIA_EGRESS_TOKEN_{WORKER,OPS,WATCHDOG,ADMIN}` (`openssl rand -hex 24` each), and generate a colon-delimited `scrypt` hash for `DOKIMASIA_PORTAL_PW_ADMIN`:
    ```bash
    python3 -m dokimasia.decision_access --hash-password
    ```

@@ -591,6 +591,7 @@ def run_catchup_slice(
     is_deterministic_fn: Callable[[BaseException], bool] | None = None,
     isolate_uid_fn: Callable[..., Any] | None = None,
     poison_threshold: int = 3,
+    backpressure_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Process one bounded newest-first slice of historical INBOX catch-up."""
     if dry_run:
@@ -615,6 +616,9 @@ def run_catchup_slice(
         _safe_commit(db)
         return {"processed": 0, "skipped": 0, "status": "error"}
 
+    if backpressure_fn is not None and backpressure_fn():
+        return {"processed": 0, "skipped": 0, "status": "backpressure"}
+
     cursor_uid = int(state.get("cursor_uid") or 0)
     target_min_uid = int(state.get("target_min_uid") or 1)
     batch_size = max(1, min(200, int(state.get("batch_size") or 25)))
@@ -634,11 +638,15 @@ def run_catchup_slice(
     processed_slice = 0
     skipped_slice = 0
     cur_cursor = cursor_uid
+    backpressured = False
 
     # Yield between messages so a busy historical batch cannot monopolize intake.
     slice_deadline = time.monotonic() + 15
     for uid in slice_uids:
         if (processed_slice or skipped_slice) and time.monotonic() >= slice_deadline:
+            break
+        if backpressure_fn is not None and backpressure_fn():
+            backpressured = True
             break
         err_key = (int(uv), int(uid))
         if "\\Deleted" in box.current_flags(uid) or not store.is_new(raw_mb, uid, None):
@@ -742,6 +750,9 @@ def run_catchup_slice(
             "status": str((cur_state or {}).get("status") or "paused"),
         }
 
+    if backpressured:
+        return {"processed": processed_slice, "skipped": skipped_slice, "status": "backpressure"}
+
     new_proc_run = int(cur_state.get("processed_run_n") or 0)
     hit_max = target_max > 0 and new_proc_run >= target_max
     remaining_in_target = [] if hit_max else [u for u in eligible if u < cur_cursor]
@@ -790,6 +801,7 @@ def idle_policy(
     default_idle: int,
     has_live_backlog: bool,
     has_inv_work: bool,
+    catchup_backpressured: bool = False,
 ) -> tuple[bool, int]:
     """Return `(skip_idle, idle_seconds)` so catch-up & live bursts never stall for 25m."""
     if has_live_backlog:
@@ -797,12 +809,14 @@ def idle_policy(
     state = get_state(store, mailbox)
     if state:
         st = str(state.get("status") or "")
+        if bool(state.get("pending_command")):
+            return True, 0
         if st in _ACTIVE_IDLE_SKIP_STATUSES:
+            if catchup_backpressured and st == "running":
+                return False, min(int(default_idle), 15)
             return True, 0
         if st in _SHORT_IDLE_STATUSES:
             return False, min(int(default_idle), 15)
-        if bool(state.get("pending_command")):
-            return True, 0
     if has_inv_work:
         return False, min(int(default_idle), 15)
     return False, int(default_idle)

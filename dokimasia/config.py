@@ -16,6 +16,7 @@ import tomllib
 import unicodedata
 
 from .instance import DEFAULT_LLM_BASE_URL, DEFAULT_LLM_KEY_ENV
+from .llm_transport import VALID_API_FORMATS, resolve_api_format
 from .policy import (
     DEFAULT_QUARANTINE_FOLDER,
     KNOWN_QUARANTINE_FOLDERS,
@@ -25,6 +26,7 @@ from .policy import (
 
 MODES = ("dark", "card_only", "flag_only", "move")
 VALID_REASONING_EFFORTS = ("", "none", "minimal", "low", "medium", "high", "xhigh", "max")
+VALID_NEWSLETTER_PAYMENT_REASSESSMENT = ("enabled", "shadow", "disabled")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -63,6 +65,7 @@ class DeliveryCfg:
 DEFAULT_LLM_MAX_BODY_CHARS = 24000
 DEFAULT_INVESTIGATOR_MAX_BODY_CHARS = 48000
 MAX_CONFIGURED_BODY_CHARS = 131_072
+MAX_INVESTIGATOR_CONCURRENCY = 4
 
 
 @dataclasses.dataclass(frozen=True)
@@ -83,6 +86,11 @@ class LlmCfg:
     # Tracks whether [llm].max_body_chars was explicitly configured so Round 2 never silently
     # enlarges an operator's explicit body/sharing limit when [investigator_llm].max_body_chars is omitted.
     max_body_chars_explicit: bool = False
+    # API wire dialect: "auto" (Anthropic when host is api.anthropic.com or path ends with /messages),
+    # "openai" (/chat/completions), or "anthropic" (native /v1/messages).
+    api_format: str = "auto"
+    # Tracks whether temperature was explicitly set in TOML so Anthropic endpoints auto-omit unset defaults.
+    temperature_explicit: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -96,7 +104,8 @@ class InvestigatorLlmCfg:
     configured, Round 2 preserves it unless `[investigator_llm].max_body_chars` overrides it.
     Explicit `max_tokens = 0` means unlimited (omit cap), and explicit `temperature = "omit"`
     sets `temperature_omit = True` so `[investigator_llm]` can omit `temperature` even when
-    `[llm]` specifies a numeric value.
+    `[llm]` specifies a numeric value. `concurrency` controls how many read-only Stage-2 worker
+    threads run per mailbox (default 1, valid range 1..4).
     """
 
     base_url: str = ""
@@ -110,6 +119,8 @@ class InvestigatorLlmCfg:
     reasoning_effort: str = ""
     temperature: float | None = None
     temperature_omit: bool = False
+    api_format: str = ""
+    concurrency: int = 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -410,6 +421,7 @@ class MailboxProfileCfg:
     policy_preset: str = "balanced"
     share_role_description: bool = True
     share_measured_norms: bool = True
+    newsletter_payment_reassessment: str = "enabled"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -611,7 +623,13 @@ def _mailbox_profile(raw: object) -> MailboxProfileCfg:
     for forbidden in ("api_key", "token", "secret", "password"):
         if forbidden in raw:
             raise ValueError(f"[mailbox_profile].{forbidden} is forbidden")
-    allowed = {"role_description", "policy_preset", "share_role_description", "share_measured_norms"}
+    allowed = {
+        "role_description",
+        "policy_preset",
+        "share_role_description",
+        "share_measured_norms",
+        "newsletter_payment_reassessment",
+    }
     unknown = sorted(set(raw.keys()) - allowed)
     if unknown:
         raise ValueError(f"[mailbox_profile] contains unknown key(s): {', '.join(unknown)}")
@@ -632,11 +650,21 @@ def _mailbox_profile(raw: object) -> MailboxProfileCfg:
     share_norms = raw.get("share_measured_norms", True)
     if type(share_norms) is not bool:
         raise ValueError("[mailbox_profile].share_measured_norms must be a boolean")
+    reassess_raw = raw.get("newsletter_payment_reassessment", "enabled")
+    if not isinstance(reassess_raw, str):
+        raise ValueError("[mailbox_profile].newsletter_payment_reassessment must be a string")
+    reassess = reassess_raw.strip().lower() or "enabled"
+    if reassess not in VALID_NEWSLETTER_PAYMENT_REASSESSMENT:
+        raise ValueError(
+            "[mailbox_profile].newsletter_payment_reassessment must be one of "
+            f"{VALID_NEWSLETTER_PAYMENT_REASSESSMENT}, got {reassess!r}"
+        )
     return MailboxProfileCfg(
         role_description=_sanitize_role_description(desc_raw),
         policy_preset=preset,
         share_role_description=share_role,
         share_measured_norms=share_norms,
+        newsletter_payment_reassessment=reassess,
     )
 
 
@@ -870,6 +898,21 @@ def _limits(raw: object) -> LimitsCfg:
     )
 
 
+def _parse_api_format(raw: object, section: str, *, allow_empty: bool = False) -> str:
+    if raw is None:
+        return "" if allow_empty else "auto"
+    if not isinstance(raw, str):
+        raise ValueError(f"[{section}].api_format must be a string")
+    val = raw.strip().lower()
+    if not val:
+        return "" if allow_empty else "auto"
+    if val not in VALID_API_FORMATS:
+        raise ValueError(
+            f"[{section}].api_format must be one of {VALID_API_FORMATS}, got {val!r}"
+        )
+    return val
+
+
 def _llm(raw: object) -> LlmCfg:
     if not raw:
         return LlmCfg()
@@ -886,15 +929,21 @@ def _llm(raw: object) -> LlmCfg:
     if type(max_tokens) is not int or max_tokens < 0:
         raise ValueError("[llm].max_tokens must be an integer >= 0")
     reasoning_effort = _parse_reasoning_effort(raw.get("reasoning_effort", ""), "llm")
-    if "temperature" in raw:
+    base_url = str(raw["base_url"]).strip() if "base_url" in raw else LlmCfg.base_url
+    api_format = _parse_api_format(raw.get("api_format"), "llm", allow_empty=False)
+    resolved_fmt = resolve_api_format(base_url, api_format)
+    temperature_explicit = "temperature" in raw
+    if temperature_explicit:
         temperature, _ = _parse_temperature(raw["temperature"], "llm")
+    elif resolved_fmt == "anthropic":
+        temperature = None
     else:
         temperature = LlmCfg.temperature
     share_pdf_text = raw.get("share_pdf_text", LlmCfg.share_pdf_text)
     if not isinstance(share_pdf_text, bool):
         raise ValueError(f"[llm].share_pdf_text must be true or false, got {share_pdf_text!r}")
     return LlmCfg(
-        base_url=str(raw["base_url"]).strip() if "base_url" in raw else LlmCfg.base_url,
+        base_url=base_url,
         model=str(raw["model"]).strip() if "model" in raw else LlmCfg.model,
         key_env=str(raw["key_env"]).strip() if "key_env" in raw else LlmCfg.key_env,
         timeout=timeout,
@@ -904,6 +953,8 @@ def _llm(raw: object) -> LlmCfg:
         temperature=temperature,
         share_pdf_text=share_pdf_text,
         max_body_chars_explicit=max_body_chars_explicit,
+        api_format=api_format,
+        temperature_explicit=temperature_explicit,
     )
 
 
@@ -961,11 +1012,21 @@ def _investigator_llm(raw: object) -> InvestigatorLlmCfg:
     reasoning_effort = _parse_reasoning_effort(
         raw.get("reasoning_effort", ""), "investigator_llm"
     )
+    api_format = _parse_api_format(raw.get("api_format"), "investigator_llm", allow_empty=True)
     temperature: float | None = None
     temperature_omit = False
     if "temperature" in raw:
         temperature, temperature_omit = _parse_temperature(
             raw["temperature"], "investigator_llm"
+        )
+    concurrency = raw.get("concurrency", InvestigatorLlmCfg.concurrency)
+    if (
+        type(concurrency) is not int
+        or concurrency < 1
+        or concurrency > MAX_INVESTIGATOR_CONCURRENCY
+    ):
+        raise ValueError(
+            f"[investigator_llm].concurrency must be an integer between 1 and {MAX_INVESTIGATOR_CONCURRENCY}"
         )
     return InvestigatorLlmCfg(
         base_url=str(raw.get("base_url", "")).strip(),
@@ -979,6 +1040,8 @@ def _investigator_llm(raw: object) -> InvestigatorLlmCfg:
         reasoning_effort=reasoning_effort,
         temperature=temperature,
         temperature_omit=temperature_omit,
+        api_format=api_format,
+        concurrency=concurrency,
     )
 
 
@@ -991,6 +1054,17 @@ def effective_investigator_llm(cfg: Config) -> LlmCfg:
     """
     inv = getattr(cfg, "investigator_llm", None) or InvestigatorLlmCfg()
     base = cfg.llm
+    eff_base_url = (inv.base_url or "").strip() or base.base_url
+    inv_fmt = (getattr(inv, "api_format", "") or "").strip().lower()
+    base_fmt = (getattr(base, "api_format", "auto") or "auto").strip().lower() or "auto"
+    url_overridden = bool((inv.base_url or "").strip() and (inv.base_url or "").strip() != (base.base_url or "").strip())
+    if inv_fmt:
+        eff_api_format = inv_fmt
+    elif url_overridden:
+        eff_api_format = "auto"
+    else:
+        eff_api_format = base_fmt
+    eff_resolved_fmt = resolve_api_format(eff_base_url, eff_api_format)
     eff_timeout = (
         int(inv.timeout)
         if (inv.timeout is not None and int(inv.timeout) > 0)
@@ -1019,12 +1093,18 @@ def effective_investigator_llm(cfg: Config) -> LlmCfg:
     )
     if getattr(inv, "temperature_omit", False):
         eff_temperature: float | None = None
+        eff_temp_explicit = True
     elif getattr(inv, "temperature", None) is not None:
         eff_temperature = float(inv.temperature)
+        eff_temp_explicit = True
+    elif eff_resolved_fmt == "anthropic" and (url_overridden or inv_fmt == "anthropic"):
+        eff_temperature = None
+        eff_temp_explicit = False
     else:
         eff_temperature = getattr(base, "temperature", 0.0)
+        eff_temp_explicit = bool(getattr(base, "temperature_explicit", False))
     return LlmCfg(
-        base_url=(inv.base_url or "").strip() or base.base_url,
+        base_url=eff_base_url,
         model=(inv.model or "").strip() or base.model,
         key_env=(inv.key_env or "").strip() or base.key_env,
         timeout=eff_timeout,
@@ -1034,6 +1114,8 @@ def effective_investigator_llm(cfg: Config) -> LlmCfg:
         temperature=eff_temperature,
         share_pdf_text=getattr(base, "share_pdf_text", True),
         max_body_chars_explicit=bool(inv_body is not None or base_body_explicit),
+        api_format=eff_api_format,
+        temperature_explicit=eff_temp_explicit,
     )
 
 

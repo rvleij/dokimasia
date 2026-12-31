@@ -13,7 +13,7 @@ import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from . import decision_trace, policy, telemetry
+from . import decision_trace, llm_transport, policy, telemetry
 from .features import reply_line
 
 log = logging.getLogger(__name__)
@@ -432,35 +432,16 @@ def _token_count(value) -> int:
 
 
 def reply_usage(body: dict, default_model: str) -> tuple[int, int, str]:
-    usage = body.get("usage")
-    if usage is None:
-        usage = {}
-    if not isinstance(usage, dict):
-        raise InvalidModelResponse("invalid usage")
-    model = body.get("model") or default_model
-    if not isinstance(model, str) or len(model) > 512 or not model.isprintable():
-        raise InvalidModelResponse("invalid model identifier")
-    return (_token_count(usage.get("prompt_tokens", usage.get("tokens_in"))),
-            _token_count(usage.get("completion_tokens", usage.get("tokens_out"))), model)
+    return llm_transport.extract_reply_usage(body, default_model, error_cls=InvalidModelResponse)
 
 
 def reply_content(body: dict) -> str | None:
-    """Return None only for the existing retry-without-token-cap protocol."""
-    choices = body.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise InvalidModelResponse("missing provider choice")
-    choice = choices[0]
-    if choice.get("finish_reason") == "length":
-        return None
-    if choice.get("finish_reason") in ("content_filter", "tool_calls", "function_call", "error"):
-        raise InvalidModelResponse("provider did not return a final answer")
-    message = choice.get("message")
-    if not isinstance(message, dict) or message.get("refusal"):
-        raise InvalidModelResponse("missing provider answer")
-    content = message.get("content")
-    if not isinstance(content, str) or len(content) > MAX_ANSWER_CHARS:
-        raise InvalidModelResponse("invalid answer size or type")
-    return content
+    """Return None only for the existing retry-on-truncation protocol (finish_reason=length / stop_reason=max_tokens)."""
+    return llm_transport.extract_reply_content(
+        body,
+        max_answer_chars=MAX_ANSWER_CHARS,
+        error_cls=InvalidModelResponse,
+    )
 
 
 def confidence(value) -> float:
@@ -1384,34 +1365,14 @@ def build_chat_payload(
     max_tokens_override: int | None = None,
     response_format: dict | None | object = _UNSET,
 ) -> dict:
-    """Build an OpenAI-compatible Chat Completions payload with reasoning-model support.
-
-    - Omits `max_tokens` when effective budget is `0` or `None` (no artificial ceiling).
-    - Includes `reasoning_effort` when configured and non-empty.
-    - Omits `temperature` when `cfg.temperature is None` (e.g. `temperature = "omit"`).
-    """
-    payload: dict = {
-        "model": cfg.model,
-        "messages": messages,
-    }
-    temp = getattr(cfg, "temperature", 0.0)
-    if temp is not None:
-        if isinstance(temp, (int, float)) and not isinstance(temp, bool):
-            payload["temperature"] = temp
-        else:
-            payload["temperature"] = 0.0
-    raw_budget = getattr(cfg, "max_tokens", 0) if max_tokens_override is None else max_tokens_override
-    if raw_budget is not None and int(raw_budget) > 0:
-        payload["max_tokens"] = int(raw_budget)
-    raw_effort = getattr(cfg, "reasoning_effort", "")
-    effort = raw_effort.strip().lower() if isinstance(raw_effort, str) else ""
-    if effort:
-        payload["reasoning_effort"] = effort
-    if response_format is _UNSET:
-        payload["response_format"] = {"type": "json_object"}
-    elif response_format is not None:
-        payload["response_format"] = dict(response_format)
-    return payload
+    """Build an OpenAI Chat Completions or native Anthropic Messages payload based on cfg."""
+    eff_rf = llm_transport._UNSET if response_format is _UNSET else response_format
+    return llm_transport.build_payload(
+        cfg,
+        messages,
+        max_tokens_override=max_tokens_override,
+        response_format=eff_rf,
+    )
 
 
 @contextmanager
@@ -1442,10 +1403,17 @@ def _model_attempt(stage, index):
 
 def call(cfg, prompt: str, api_key: str, *, lang: str | None = None) -> Verdict:
     # `max_tokens` covers the model's HIDDEN reasoning as well as the answer: 0 means
-    # unlimited (omit cap). When a positive cap truncates (`finish_reason == "length"`),
-    # retry with `max_tokens` omitted instead of hitting an artificial ceiling.
+    # unlimited on OpenAI (omit cap) or concrete default on Anthropic. When a cap truncates
+    # (`finish_reason == "length"` / `stop_reason == "max_tokens"`), retry with the next
+    # transport budget (omitted on OpenAI, bumped 4096->8192->16384 on Anthropic).
     raw_max = getattr(cfg, "max_tokens", 0)
     budget = 0 if raw_max is None else max(0, int(raw_max))
+    api_format = llm_transport.resolve_api_format(
+        getattr(cfg, "base_url", ""),
+        getattr(cfg, "api_format", "auto"),
+    )
+    url = llm_transport.endpoint_url(cfg.base_url, api_format)
+    headers = llm_transport.request_headers(api_key, api_format=api_format)
     sys_msg = system_prompt(lang)
     messages = [{"role": "system", "content": sys_msg},
                 {"role": "user", "content": prompt}]
@@ -1454,9 +1422,10 @@ def call(cfg, prompt: str, api_key: str, *, lang: str | None = None) -> Verdict:
     for attempt in range(3):
         payload = build_chat_payload(cfg, messages, max_tokens_override=budget)
         req = urllib.request.Request(
-            cfg.base_url.rstrip("/") + "/chat/completions",
+            url,
             data=json.dumps(payload).encode(),
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
+            headers=headers,
+        )
         t0 = time.time()
         try:
             with _model_attempt("classifier_attempt", attempt) as metrics:
@@ -1466,10 +1435,11 @@ def call(cfg, prompt: str, api_key: str, *, lang: str | None = None) -> Verdict:
                 content = reply_content(body)
                 if content is None:
                     metrics["outcome"] = "truncated"
-                    cap_label = budget if budget > 0 else "omitted"
+                    cap_label = payload.get("max_tokens", "omitted")
                     last = InvalidModelResponse(f"output truncated at max_tokens={cap_label}")
-                    if budget > 0:
-                        budget = 0
+                    next_budget = llm_transport.next_truncation_budget(budget, api_format=api_format)
+                    if next_budget is not None:
+                        budget = next_budget
                         continue
                     break
                 tokens_in, tokens_out, raw_model = reply_usage(body, cfg.model)
@@ -1500,21 +1470,28 @@ def call_structured(cfg, system: str, prompt: str, api_key: str, *,
                     max_tokens: int | None = None) -> tuple[dict, int, int]:
     """One stateless structured call with an arbitrary system prompt (Fase C1 label layer).
 
-    Same transport, retries and `response_format=json_object` discipline as `call()`, but
-    schema-agnostic: returns (model_json_object, tokens_in, tokens_out). Truncation retries
-    with `max_tokens` omitted; the shared `json_from_model_text` extraction decides.
+    Same transport, retries and JSON-extraction discipline as `call()`, but schema-agnostic:
+    returns (model_json_object, tokens_in, tokens_out). Truncation retries advance via
+    `llm_transport.next_truncation_budget`; shared `json_from_model_text` decides validity.
     """
     raw_max = getattr(cfg, "max_tokens", 0) if max_tokens is None else max_tokens
     budget = 0 if raw_max is None else max(0, int(raw_max))
+    api_format = llm_transport.resolve_api_format(
+        getattr(cfg, "base_url", ""),
+        getattr(cfg, "api_format", "auto"),
+    )
+    url = llm_transport.endpoint_url(cfg.base_url, api_format)
+    headers = llm_transport.request_headers(api_key, api_format=api_format)
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": prompt}]
     last: Exception | None = None
     for attempt in range(3):
         payload = build_chat_payload(cfg, messages, max_tokens_override=budget)
         req = urllib.request.Request(
-            cfg.base_url.rstrip("/") + "/chat/completions",
+            url,
             data=json.dumps(payload).encode(),
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
+            headers=headers,
+        )
         try:
             with _model_attempt("structured_attempt", attempt) as metrics:
                 with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
@@ -1523,10 +1500,11 @@ def call_structured(cfg, system: str, prompt: str, api_key: str, *,
                 content = reply_content(body)
                 if content is None:
                     metrics["outcome"] = "truncated"
-                    cap_label = budget if budget > 0 else "omitted"
+                    cap_label = payload.get("max_tokens", "omitted")
                     last = InvalidModelResponse(f"output truncated at max_tokens={cap_label}")
-                    if budget > 0:
-                        budget = 0
+                    next_budget = llm_transport.next_truncation_budget(budget, api_format=api_format)
+                    if next_budget is not None:
+                        budget = next_budget
                         continue
                     break
                 obj = json_from_model_text(content)
@@ -1751,7 +1729,12 @@ def second_opinion(cfg, prompt: str, api_key: str, *, lang: str | None = None) -
         {"role": "system", "content": sys_msg},
         {"role": "user", "content": prompt},
     ]
-    url = cfg.base_url.rstrip("/") + "/chat/completions"
+    api_format = llm_transport.resolve_api_format(
+        getattr(cfg, "base_url", ""),
+        getattr(cfg, "api_format", "auto"),
+    )
+    url = llm_transport.endpoint_url(cfg.base_url, api_format)
+    headers = llm_transport.request_headers(api_key, api_format=api_format)
     t0 = time.time()
     reason = "unknown"
     for attempt in range(2):
@@ -1759,7 +1742,7 @@ def second_opinion(cfg, prompt: str, api_key: str, *, lang: str | None = None) -
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode(),
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            headers=headers,
         )
         try:
             with _model_attempt("opinion_attempt", attempt) as metrics:
@@ -1770,8 +1753,9 @@ def second_opinion(cfg, prompt: str, api_key: str, *, lang: str | None = None) -
                 if content is None:
                     metrics["outcome"] = "truncated"
                     reason = "truncated"
-                    if attempt == 0 and budget > 0:
-                        budget = 0
+                    next_budget = llm_transport.next_truncation_budget(budget, api_format=api_format)
+                    if attempt == 0 and next_budget is not None:
+                        budget = next_budget
                         continue
                     break
                 res = parse_second_opinion(content, lang=lang)

@@ -770,6 +770,8 @@ class PortalV2ObservabilityTests(unittest.TestCase):
                 return [{"mailbox": "robin@example.com", "registrable_domain": "org.example", "typical_link_domains": ["org.example"], "typical_attach_types": ["pdf"], "dkim_selectors": ["s1"], "relay_domains": [], "mailer_families": {}, "ask_counts": {}, "sample_n": 7, "updated_at": None}]
             if "FROM portal_flood_status" in sql and "NOT is_active" in sql:
                 return [{"mailbox": "robin@example.com", "active_since": None, "expires_at": None, "is_active": False, "last_alert_at": datetime(2026, 12, 11, tzinfo=timezone.utc), "peak_distinct_15m": 44, "baseline_p95": 3.0, "suppressed_count": 8, "updated_at": None}]
+            if "FROM portal_mail_ocr_events" in sql:
+                return [{"scanned": 10, "clean": 7, "link_hits": 2, "lookalike_hits": 1, "flagged": 3, "timed_out": 0, "budget_exceeded": 0}]
             if "FROM portal_mail_stream" in sql and "ocr_used" in sql:
                 self.assertIn("measured->'ocr_used' = 'true'::jsonb", sql)
                 self.assertIn("COALESCE(measured->'signal_codes', '[]'::jsonb) ?", sql)
@@ -795,12 +797,23 @@ class PortalV2ObservabilityTests(unittest.TestCase):
         self.assertEqual(st["telemetry"]["ocr_30d"], {"scanned": 10, "clean": 7, "link_hits": 2, "lookalike_hits": 1, "flagged": 3, "timed_out": 0, "budget_exceeded": 0})
         self.assertEqual(len(st["flood_history"]), 1)
 
-        # Fail-open when views don't exist
+        # Fail-open when views don't exist (also covers pre-036 OCR fallback)
         def handler_absent(sql: str, params: tuple):
             if "to_regclass(%s)" in sql:
                 return [{"ok": False}]
-            if "portal_domain_style_profiles" in sql or "portal_flood_status" in sql:
-                raise AssertionError("Must not query absent 004/005 views")
+            if (
+                "portal_domain_style_profiles" in sql
+                or "portal_flood_status" in sql
+                or "portal_mail_ocr_events" in sql
+                or "portal_mail_stream_light" in sql
+                or "portal_mail_signals_light" in sql
+                or "portal_investigator_outcomes" in sql
+            ):
+                raise AssertionError(f"Must not query absent view: {sql}")
+            if "FROM portal_mail_stream" in sql and "ocr_used" in sql:
+                self.assertIn("measured->'ocr_used' = 'true'::jsonb", sql)
+                self.assertIn("COALESCE(measured->'signal_codes', '[]'::jsonb) ?", sql)
+                return [{"scanned": 4, "clean": 3, "link_hits": 1, "lookalike_hits": 0, "flagged": 1, "timed_out": 0, "budget_exceeded": 0}]
             if "FROM contact WHERE mailbox = ANY(%s)" in sql:
                 return [{"total": 0, "trusted": 0, "blocked": 0, "domains": 0}]
             return []
@@ -809,6 +822,8 @@ class PortalV2ObservabilityTests(unittest.TestCase):
         learn_abs = portal_read.learning_overview(conn_abs, ["robin"])
         self.assertEqual(learn_abs["domain_style_profiles"], [])
         self.assertEqual(learn_abs["flood_history"], [])
+        st_abs = portal_read.statistics_overview(conn_abs, ["robin"])
+        self.assertEqual(st_abs["telemetry"]["ocr_30d"]["scanned"], 4)
 
     def test_decision_pages_ux_css_dark_mode_trend_svg_alert_tile_and_investigated_drawer(self):
         from dokimasia import decision_pages as dp
