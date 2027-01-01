@@ -411,6 +411,137 @@ class HeldForHumanReasonUxTests(unittest.TestCase):
             ):
                 self.assertTrue(i18n.catalog(lang).get(k), f"missing {k} in {lang}")
 
+    def test_extra_blockers_and_contract_reason_blockers_surface_in_portal_across_langs(self):
+        from dokimasia import i18n
+        extra_codes = (
+            "brand_mismatch_risk",
+            "dmarc_failed",
+            "reply_redirect_sensitive_ask",
+            "off_channel_sensitive_ask",
+            "unverified_auth_payment",
+            "pivot_unresolved",
+            "unresolved_sensitive_ask",
+            "opaque_wrapper_auth_unverified",
+            "opaque_wrapper_ungrounded",
+            "opaque_wrapper_tracker_unproven",
+            "opaque_wrapper_incomplete",
+        )
+        for lang in ("en", "nl", "de"):
+            cat = i18n.catalog(lang)
+            generic_fallback = cat["CONTRACT_REASONS"]["no_deterministic_lowering_contract"]
+            for code in extra_codes:
+                with self.subTest(lang=lang, code=code):
+                    inv = self._case185_dict(contract_reason="no_deterministic_lowering_contract")["investigator"]
+                    inv["blocked_reason"] = code
+                    expected_label = cat["DIAGNOSTICS_EXTRA_BLOCKERS"][code]
+                    resolved_code, resolved_label = decision_pages._investigator_reason(inv, lang)
+                    self.assertEqual(resolved_code, code)
+                    self.assertEqual(resolved_label, expected_label)
+                    self.assertNotEqual(resolved_label, generic_fallback)
+
+                    hero, ai_cleared = decision_pages._held_reason_callout(inv, ["Brand mismatch trigger"], lang=lang)
+                    self.assertTrue(ai_cleared)
+                    self.assertIn(expected_label, hero)
+                    self.assertNotIn(generic_fallback, hero)
+                    self.assertNotIn(code, hero)
+
+                    drawer = decision_pages._investigator_drawer_html(inv, lang=lang)
+                    self.assertIn(expected_label, drawer)
+                    self.assertIn(f"<code>{code}</code>", drawer)
+
+                    with i18n.use_language(lang):
+                        panel = portal_pages._investigator_detail_panel(inv)
+                        self.assertIn(expected_label, panel)
+                        self.assertIn(f"<code>{code}</code>", panel)
+                        self.assertNotIn(generic_fallback, panel)
+
+            # Contract-reason-only blocked_reason codes also resolve instead of falling back.
+            with self.subTest(lang=lang, code="rdap_young_domain"):
+                inv = self._case185_dict(contract_reason="no_deterministic_lowering_contract")["investigator"]
+                inv["blocked_reason"] = "rdap_young_domain"
+                expected_label = cat["CONTRACT_REASONS"]["rdap_young_domain"]
+                resolved_code, resolved_label = decision_pages._investigator_reason(inv, lang)
+                self.assertEqual(resolved_code, "rdap_young_domain")
+                self.assertEqual(resolved_label, expected_label)
+
+            # brand_mismatch_risk copy mentions invoice/payment context across en/nl/de.
+            bm_extra = cat["DIAGNOSTICS_EXTRA_BLOCKERS"]["brand_mismatch_risk"].lower()
+            bm_diag = cat["DIAGNOSTICS_REASONS"]["brand_mismatch_risk"].lower()
+            payment_token = {"en": "invoice/payment", "nl": "factuur", "de": "rechnung"}[lang]
+            self.assertIn(payment_token, bm_extra)
+            self.assertIn(payment_token, bm_diag)
+
+            # Investigated runs list also surfaces brand_mismatch_risk on keep_human rows.
+            from datetime import datetime, timezone
+            with i18n.use_language(lang):
+                runs_page = portal_pages.investigated(
+                    {
+                        "available": True,
+                        "counts_7d": {"keep_human": 1},
+                        "runs": [
+                            {
+                                "mailbox": "robin@example.com",
+                                "uidvalidity": 1,
+                                "uid": 42,
+                                "subject": "Monthly statement",
+                                "from_addr": "billing@cloud.example",
+                                "from_domain": "cloud.example",
+                                "job_created_at": datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc),
+                                "contract_outcome": "keep_human",
+                                "contract_reason": "no_deterministic_lowering_contract",
+                                "blocked_reason": "brand_mismatch_risk",
+                                "verdict": "safe",
+                                "confidence": 0.95,
+                                "summary": "Established billing sender.",
+                                "reasoning": [],
+                                "evidence_refs": [],
+                            }
+                        ],
+                    },
+                    ["Robin"],
+                    "Robin",
+                )
+                self.assertIn(cat["DIAGNOSTICS_EXTRA_BLOCKERS"]["brand_mismatch_risk"], runs_page)
+                self.assertIn("<code>brand_mismatch_risk</code>", runs_page)
+                self.assertNotIn(generic_fallback, runs_page)
+
+    def test_safe_ai_retained_hold_callout_and_reason_precedence(self):
+        from dokimasia import i18n
+        for lang in ("en", "nl", "de"):
+            cat = i18n.catalog(lang)
+            generic_fallback = cat["CONTRACT_REASONS"]["no_deterministic_lowering_contract"]
+            bm_label = cat["DIAGNOSTICS_EXTRA_BLOCKERS"]["brand_mismatch_risk"]
+
+            # High-confidence Safe (95%) Stage 2 verdict with retained keep_human brand_mismatch_risk hold
+            # surfaces both the safe-AI hold heading and the concrete blocker reason.
+            inv_hold = self._case185_dict(contract_reason="no_deterministic_lowering_contract")["investigator"]
+            inv_hold["verdict"] = "safe"
+            inv_hold["confidence"] = 0.95
+            inv_hold["blocked_reason"] = "brand_mismatch_risk"
+            hero, ai_cleared = decision_pages._held_reason_callout(inv_hold, ["Brand mismatch trigger"], lang=lang)
+            self.assertTrue(ai_cleared)
+            self.assertIn(cat["decisions.held_ai_cleared_heading"], hero)
+            self.assertIn(bm_label, hero)
+            self.assertNotIn(generic_fallback, hero)
+
+            # Non-keep_human outcomes ignore blocked_reason and keep their contract_reason.
+            for outcome, creason in (
+                ("soft_clear", "grounded_ai_clear"),
+                ("upgrade", "investigator_upgrade"),
+                ("iban_verified_clear", "iban_website_proof_verified"),
+            ):
+                inv_other = dict(inv_hold, contract_outcome=outcome, contract_reason=creason, blocked_reason="brand_mismatch_risk")
+                code, label = decision_pages._investigator_reason(inv_other, lang)
+                self.assertEqual(code, creason)
+                self.assertEqual(label, cat["CONTRACT_REASONS"][creason])
+
+            # Concrete keep_human contract_reason values take precedence over blocked_reason.
+            for concrete_reason in ("unverified_or_changed_iban", "pivot_unresolved"):
+                inv_concrete = dict(inv_hold, contract_outcome="keep_human", contract_reason=concrete_reason, blocked_reason="brand_mismatch_risk")
+                code, label = decision_pages._investigator_reason(inv_concrete, lang)
+                self.assertEqual(code, concrete_reason)
+                self.assertEqual(label, cat["CONTRACT_REASONS"][concrete_reason])
+
 
 if __name__ == "__main__":
     unittest.main()

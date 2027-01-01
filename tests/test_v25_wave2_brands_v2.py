@@ -223,6 +223,197 @@ class Wave2BrandPacksV2UnitTests(unittest.TestCase):
         )
         self.assertEqual(ls_google_short["same_sender_or_brand"], 0)
 
+    def test_2_2_amazon_web_services_aws_domain_and_spoof_resistance(self):
+        reg = brand_domains.load_brand_registry(("global",))
+
+        # Authenticated mail from Amazon Web Services on aws.com (or subdomain) does not trigger brand_mismatch.
+        for addr, dom in (
+            ("billing@aws.com", "aws.com"),
+            ("no-reply@billing.aws.com", "billing.aws.com"),
+        ):
+            with self.subTest(legit=addr):
+                ok_msg = _msg(
+                    f"Amazon Web Services <{addr}>",
+                    subject="Your monthly statement is available",
+                    auth=f"mx.mailbox.test; spf=pass; dkim=pass header.d={dom}; dmarc=pass header.from={dom}",
+                )
+                sig_ok = signals.rule_signals(ok_msg, brand_domains=reg, authserv="mx.mailbox.test")
+                self.assertNotIn("brand_mismatch", sig_ok["signal_codes"])
+                self.assertNotIn("brand_dmarc_fail", sig_ok["signal_codes"])
+
+        # DMARC failure on aws.com still triggers brand_dmarc_fail at suspicious floor.
+        fail_msg = _msg(
+            "Amazon Web Services <billing@aws.com>",
+            auth="mx.mailbox.test; spf=fail; dkim=fail; dmarc=fail header.from=aws.com",
+        )
+        sig_fail = signals.rule_signals(fail_msg, brand_domains=reg, authserv="mx.mailbox.test")
+        self.assertIn("brand_dmarc_fail", sig_fail["signal_codes"])
+        self.assertEqual(sig_fail["floor"], "suspicious")
+
+        # Lookalike, freemail, and unowned domains claiming Amazon Web Services still trigger brand_mismatch.
+        for spoof_addr in (
+            "billing@aws-billing-check.example",
+            "aws-billing@gmail.com",
+            "support@unowned-cloud.example",
+        ):
+            with self.subTest(spoof=spoof_addr):
+                spoof_msg = _msg(
+                    f"Amazon Web Services <{spoof_addr}>",
+                    auth="mx.mailbox.test; dkim=pass; dmarc=pass",
+                )
+                sig_spoof = signals.rule_signals(spoof_msg, brand_domains=reg, authserv="mx.mailbox.test")
+                self.assertIn("brand_mismatch", sig_spoof["signal_codes"])
+
+        # aws.com is an exclusive Amazon domain, while amazonaws.com remains a shared service domain.
+        amazon = reg.get("Amazon")
+        self.assertIsNotNone(amazon)
+        self.assertIn("aws.com", amazon.exclusive_domains)
+        self.assertFalse(reg.is_shared_service_domain("aws.com"))
+        self.assertEqual(reg.owners("aws.com", exclusive=True), {"amazon"})
+        self.assertTrue(reg.is_shared_service_domain("amazonaws.com"))
+        self.assertIn("amazonaws.com", amazon.shared_service_domains)
+        self.assertEqual(reg.owners("amazonaws.com", exclusive=True), set())
+        self.assertTrue(signals.same_vt_brand("billing.aws.com", "amazon.com", reg))
+        self.assertFalse(signals.same_vt_brand("aws.com", "evil.s3.amazonaws.com", reg))
+
+        # Shared infrastructure (amazonaws.com) never grants exclusive link trust.
+        ls_aws_console = features.summarize_link_roles(
+            [{"href": "https://console.aws.amazon.com/billing/home", "anchor": "Billing Console"}],
+            from_domain="billing.aws.com",
+            ownership_sets=reg,
+        )
+        self.assertEqual(ls_aws_console["same_sender_or_brand"], 1)
+        ls_s3_shared = features.summarize_link_roles(
+            [{"href": "https://evil.s3.amazonaws.com/invoice", "anchor": "Invoice"}],
+            from_domain="billing.aws.com",
+            ownership_sets=reg,
+        )
+        self.assertEqual(ls_s3_shared["same_sender_or_brand"], 0)
+        self.assertEqual(ls_s3_shared["user_hosted_saas_links"], 1)
+
+    def test_2_2_aws_passive_invoice_full_pipeline_clears_without_3b_and_shared_infra_stays_isolated(self):
+        from dokimasia import bills, investigator
+        reg = brand_domains.load_brand_registry(("global",))
+        raw_msg = _msg(
+            "Amazon Web Services <billing@aws.com>",
+            subject="Amazon Web Services Billing Statement Available",
+            body=(
+                "Your AWS billing statement for December is ready.\n"
+                "Amount: USD 42.10 (automatically charged to your card on file).\n"
+                "Invoice: AWS-2026-1201\n"
+                "View statement: https://console.aws.amazon.com/billing/home\n"
+            ),
+            auth=(
+                "mx.mailbox.test; spf=pass smtp.mailfrom=billing@aws.com; "
+                "dkim=pass header.d=aws.com; dmarc=pass header.from=aws.com"
+            ),
+        )
+        facts = features.sender_facts(raw_msg, tuple(reg.identity_domain_sets()))
+        body = features.body_text(raw_msg)
+        links = features.extract_links(raw_msg, include_plain=True)
+        payment = bills.payment_deviation(
+            [], [], mailbox="user@mailbox.test", from_addr=facts["from_addr"],
+            message_id="<aws-stmt-2026-1201@aws.com>",
+        )
+        relation = {"in_n": 6, "out_n": 0, "in_junk": 0}
+        sig = signals.rule_signals(
+            raw_msg,
+            brand_domains=reg,
+            authserv="mx.mailbox.test",
+            history_hits=6,
+            sent_to=0,
+            payment=payment,
+            relation=relation,
+        )
+        # With Fix 2 alone, brand_mismatch does not fire on authenticated aws.com.
+        self.assertNotIn("brand_mismatch", sig["signal_codes"])
+        self.assertEqual(sig["floor"], "safe")
+
+        verdict = classify.parse_response(
+            json.dumps({
+                "verdict": "safe",
+                "confidence": 0.96,
+                "category": "bill",
+                "claimed_org": "Amazon Web Services",
+                "sender_brand_fit": "matches",
+                "payment_kind": "autopay_or_prepaid",
+                "asks_for": {
+                    "credentials": False,
+                    "payment": False,
+                    "personal_data": False,
+                    "attachment_open": False,
+                    "paid_service": False,
+                    "third_party_referral": False,
+                    "off_channel": False,
+                },
+                "bill": {
+                    "payee": "Amazon Web Services",
+                    "amount": "42.10",
+                    "currency": "USD",
+                    "invoice_no": "AWS-2026-1201",
+                    "iban": "",
+                    "due_date": "YYYY-MM-DD",
+                },
+                "reasons": ["Routine recurring AWS autopay statement"],
+            }),
+            strict=True,
+        )
+        contact = escalation.assess_contact(
+            signals=sig,
+            verdict=verdict,
+            body=body,
+            links=links,
+            attachments=[],
+            personal_score=0,
+            facts=facts,
+            payment=payment,
+            relation=relation,
+            link_history={"console.aws.amazon.com"},
+        )
+        sig_out, dec = escalation.contact_decision(verdict, sig, contact)
+        self.assertEqual(dec.level, 0)
+        self.assertEqual(dec.action, "none")
+        self.assertNotIn("brand_mismatch", sig_out.get("signal_codes") or ())
+
+        # Even if Stage 2 runs, it confirms safe directly without invoking Option 3B.
+        contract = investigator.verify_evidence_contract(
+            phase1_level=dec.level,
+            phase1_verdict=verdict.verdict,
+            signals=sig_out,
+            verdict_obj=verdict,
+            payment=payment,
+            inv_result={"verdict": "safe", "confidence": 0.96},
+            relation=relation,
+            links=links,
+            link_history={"console.aws.amazon.com"},
+        )
+        self.assertEqual(contract["outcome"], "no_change")
+        self.assertEqual(contract["target_level"], 0)
+        self.assertNotIn("contract:autopay_brand_continuity_clear", contract["evidence_refs"])
+
+        # Shared-infrastructure sender claiming Amazon Web Services on customer.s3.amazonaws.com
+        # stays blocked on payment context in Stage 2 (shared domain cannot bypass payment auth).
+        shared_msg = _msg(
+            "Amazon Web Services <notify@customer.s3.amazonaws.com>",
+            subject="AWS Billing Notice",
+            body="Statement total 42.10 USD.",
+            auth="mx.mailbox.test; spf=pass; dkim=pass header.d=customer.s3.amazonaws.com; dmarc=pass header.from=customer.s3.amazonaws.com",
+        )
+        sig_shared = signals.rule_signals(shared_msg, brand_domains=reg, authserv="mx.mailbox.test")
+        c_shared = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="review",
+            signals=sig_shared,
+            verdict_obj=verdict,
+            payment=payment,
+            inv_result={"verdict": "safe", "confidence": 0.96},
+            relation=relation,
+            links=[],
+            link_history=set(),
+        )
+        self.assertEqual(c_shared["outcome"], "keep_human")
+        self.assertIn("unverified_auth_payment", c_shared["blocked_reasons"])
+
     def test_2_2_custom_pack_cannot_weaken_builtin_protection(self):
         builtin = brand_domains.load_brand_registry(("global",))
         custom_v2 = {

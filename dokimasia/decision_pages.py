@@ -1953,8 +1953,12 @@ def _investigator_reason(inv, lang):
     if inv.get('contract_outcome') == 'keep_human' and reason == 'no_deterministic_lowering_contract':
         code = inv.get('blocked_reason')
         if isinstance(code, str):
-            label = i18n.lookup('LOWERING_BLOCKERS', code, lang=lang)
-            if label:
+            label = (
+                i18n.lookup('LOWERING_BLOCKERS', code, lang=lang)
+                or i18n.lookup('DIAGNOSTICS_EXTRA_BLOCKERS', code, lang=lang)
+                or i18n.lookup('CONTRACT_REASONS', code, lang=lang)
+            )
+            if isinstance(label, str) and label:
                 return code, label
     return reason, _contract_reason_label(reason, lang=lang)
 
