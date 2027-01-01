@@ -313,6 +313,7 @@ def run_due_once(
 
 REVIEW_VERIFY_INTERVAL_S = 300.0
 REVIEW_VERIFY_TTL_S = 21600.0
+REVIEW_VERIFY_MISSING_TTL_S = 21600.0
 REVIEW_VERIFY_MAX_ITEMS = 200
 
 
@@ -327,15 +328,71 @@ def _operator_integrity_enabled() -> bool:
     return False
 
 
+def _is_select_folder_error(exc: Exception) -> bool:
+    """True for IMAP SELECT folder-unavailable RuntimeErrors (distinct from transport/auth/SEARCH errors)."""
+    if not isinstance(exc, RuntimeError):
+        return False
+    msg = str(exc)
+    return msg.startswith("SELECT ") and " failed:" in msg
+
+
+def _safe_review_verify_error_reason(exc: Exception) -> str:
+    """Map an unexpected review-verify exception to a fixed redacted reason code (zero PII/credentials)."""
+    import imaplib
+
+    if isinstance(exc, ValueError):
+        return "invalid_input"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, OSError):
+        return "network_error"
+    if isinstance(exc, imaplib.IMAP4.abort):
+        return "imap_abort"
+    if isinstance(exc, imaplib.IMAP4.error):
+        return "imap_protocol_error"
+    if isinstance(exc, RuntimeError):
+        msg = str(exc)
+        if msg == "review_verify_no_selectable_folders":
+            return "no_selectable_folders"
+        if msg.startswith("review location SEARCH failed"):
+            return "imap_search_failed"
+        if msg.startswith("invalid review location SEARCH"):
+            return "imap_search_invalid"
+        if msg.startswith("SELECT ") and " failed:" in msg:
+            return "imap_select_failed"
+        return "runtime_error"
+    mod_name = type(exc).__module__ or ""
+    if mod_name.startswith("psycopg2"):
+        return "db_error"
+    return "unexpected_error"
+
+
 def _verify_review_location_ro(box: Any, message_id: str, *, review_folder: str = "AI Reviewed") -> dict[str, Any]:
     """Read-only EXAMINE check confirming a moved message's location (never alters flags)."""
-    from .policy import KNOWN_QUARANTINE_FOLDERS
+    from .policy import DEFAULT_QUARANTINE_FOLDER, KNOWN_QUARANTINE_FOLDERS
 
     if not isinstance(message_id, str) or not message_id.strip():
         raise ValueError("missing Message-ID for review verification")
-    primary = review_folder if review_folder in KNOWN_QUARANTINE_FOLDERS else "AI Reviewed"
-    for folder in (primary, "Junk", "Trash", "INBOX"):
-        box.select(folder, readonly=True)
+    primary = review_folder if review_folder in KNOWN_QUARANTINE_FOLDERS else DEFAULT_QUARANTINE_FOLDER
+    candidates: list[str] = []
+    for folder in (DEFAULT_QUARANTINE_FOLDER, primary, "Junk", "Trash", "INBOX"):
+        if folder and folder not in candidates:
+            candidates.append(folder)
+
+    selected_any = False
+    quarantine_selected = False
+    last_select_err: RuntimeError | None = None
+    for folder in candidates:
+        try:
+            box.select(folder, readonly=True)
+        except RuntimeError as exc:
+            if not _is_select_folder_error(exc):
+                raise
+            last_select_err = exc
+            continue
+        selected_any = True
+        if folder in KNOWN_QUARANTINE_FOLDERS:
+            quarantine_selected = True
         typ, data = box.conn.uid("SEARCH", None, "HEADER", "Message-ID", message_id)
         if typ != "OK" or not data or not isinstance(data[0], bytes):
             raise RuntimeError("review location SEARCH failed in " + folder)
@@ -348,7 +405,12 @@ def _verify_review_location_ro(box: Any, message_id: str, *, review_folder: str 
                 "folder": folder,
                 "found_uids": sorted({int(token) for token in tokens}),
             }
-    return {"outcome": "moved_message_missing_in_review"}
+    if not selected_any:
+        raise RuntimeError("review_verify_no_selectable_folders") from last_select_err
+    result: dict[str, Any] = {"outcome": "moved_message_missing_in_review"}
+    if not quarantine_selected:
+        result["folder_missing"] = True
+    return result
 
 
 def verify_moved_reviews_once(
@@ -366,13 +428,17 @@ def verify_moved_reviews_once(
     """
     import psycopg2
     from psycopg2.extras import RealDictCursor
+    from .policy import DEFAULT_QUARANTINE_FOLDER
 
     ts = time.time() if now is None else float(now)
     mailbox = str(getattr(getattr(cfg, "imap", None), "mailbox", "") or "").strip().lower()
     if not mailbox:
         return {"ok": False, "checked": 0, "reason": "missing_mailbox"}
     meta_key = f"review_verify:{mailbox}"
-    default_review = str(getattr(getattr(cfg, "folders", None), "review", "") or "AI Reviewed").strip() or "AI Reviewed"
+    default_review = (
+        str(getattr(getattr(cfg, "folders", None), "review", "") or DEFAULT_QUARANTINE_FOLDER).strip()
+        or DEFAULT_QUARANTINE_FOLDER
+    )
 
     existing_items: dict[str, dict[str, Any]] = {}
     moved_rows: list[tuple[dict[str, Any], str, str]] = []
@@ -422,12 +488,12 @@ def verify_moved_reviews_once(
     updated_items: dict[str, dict[str, Any]] = {}
     for row, ikey, target_folder in moved_rows:
         cached = existing_items.get(ikey)
+        cached_outcome = cached.get("outcome") if isinstance(cached, dict) else None
+        cached_age = ts - float((cached or {}).get("verified_at") or 0.0)
         if cached and (
-            cached.get("outcome") == "operator_relocated"
-            or (
-                cached.get("outcome") == "review_verified"
-                and (ts - float(cached.get("verified_at") or 0.0)) < REVIEW_VERIFY_TTL_S
-            )
+            cached_outcome == "operator_relocated"
+            or (cached_outcome == "review_verified" and cached_age < REVIEW_VERIFY_TTL_S)
+            or (cached_outcome == "moved_message_missing_in_review" and cached_age < REVIEW_VERIFY_MISSING_TTL_S)
         ):
             updated_items[ikey] = cached
         else:
@@ -454,6 +520,8 @@ def verify_moved_reviews_once(
                     entry["folder"] = str(loc["folder"])[:64]
                 if loc.get("found_uids"):
                     entry["found_uids"] = [int(u) for u in loc["found_uids"][:10]]
+                if loc.get("folder_missing"):
+                    entry["folder_missing"] = True
                 updated_items[ikey] = entry
         finally:
             box.close()
@@ -507,7 +575,11 @@ def start_maintenance_worker(
                     try:
                         verify_moved_reviews_once(cfg, store_dsn, now=now_ts)
                     except Exception as exc:
-                        log.warning("worker review-verify error (%s)", type(exc).__name__)
+                        log.warning(
+                            "worker review-verify error (%s: %s)",
+                            type(exc).__name__,
+                            _safe_review_verify_error_reason(exc),
+                        )
                     last_rv = now_ts
             stop_ev.wait(POLL_TICK_S)
 

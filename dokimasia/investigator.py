@@ -1894,12 +1894,44 @@ class ToolBelt:
                 _safe_rollback(getattr(self.store, "db", None))
 
         # 7. Live payment anchors (`dokimasia.payment_anchors` — live revocations stay authoritative!)
+        _from_dom_pa = str(facts.get("from_domain") or "").strip().lower().rstrip(".")
+        if not _from_dom_pa and "@" in from_addr:
+            _from_dom_pa = from_addr.rsplit("@", 1)[-1].strip().rstrip(".")
+        _pa_dom_raw = _from_dom_pa or reg_dom
+        _pa_tenant_reg = features.tenant_registrable_domain(_pa_dom_raw) if _pa_dom_raw else ""
+        _pa_shared_dom = bool(facts.get("freemail")) or any(
+            bool(d) and (baseline.is_shared_sender_domain(d) or features.is_shared_mailbox_domain(d))
+            for d in (_from_dom_pa, reg_dom, _pa_tenant_reg)
+        )
+
+        def _sibling_role_label(raw_addr: object) -> str:
+            addr_s = str(raw_addr or "").strip().lower()
+            if "@" not in addr_s:
+                return "other_mailbox"
+            local = addr_s.rsplit("@", 1)[0].split("+", 1)[0].strip()
+            if not local:
+                return "other_mailbox"
+            role_tokens = (
+                features._SERVICE_ROLE_LOCALS
+                | frozenset({
+                    "onboarding", "accounting", "accounts", "finance", "payments", "payment",
+                    "administratie", "boekhouding", "incasso", "rekening", "facturatie",
+                    "membership", "ledenadministratie", "secretariaat", "penningmeester",
+                    "treasury", "ar", "ap", "sales", "contact", "service", "orders", "order",
+                })
+            )
+            if local in role_tokens:
+                return local[:24]
+            return "other_mailbox"
+
         if from_addr:
+            pg_pa_ok = False
             try:
                 with self.store.db.cursor() as cur:
                     cur.execute("SELECT to_regclass('dokimasia.payment_anchors') IS NOT NULL")
                     pa_exists = cur.fetchone()
                     if pa_exists and _row_values(pa_exists)[0]:
+                        pg_pa_ok = True
                         has_trust_state = conversation._table_has_column(
                             cur, "dokimasia.payment_anchors", "trust_state"
                         )
@@ -1936,8 +1968,101 @@ class ToolBelt:
                             })
                         if anchors_out:
                             out["payment_anchors"] = anchors_out
+
+                        if _pa_tenant_reg and "." in _pa_tenant_reg and not _pa_shared_dom:
+                            if has_trust_state:
+                                cur.execute(
+                                    """SELECT from_addr, iban, verified_by, verified_at, trust_state, revoked_at
+                                       FROM dokimasia.payment_anchors
+                                       WHERE mailbox = %s
+                                         AND lower(coalesce(from_addr, '')) <> %s
+                                         AND (lower(coalesce(from_addr, '')) LIKE %s
+                                              OR lower(coalesce(from_addr, '')) LIKE %s)
+                                       ORDER BY verified_at DESC
+                                       LIMIT 20""",
+                                    (self.mailbox, from_addr, f"%@{_pa_tenant_reg}", f"%@%.{_pa_tenant_reg}"),
+                                )
+                            else:
+                                cur.execute(
+                                    """SELECT from_addr, iban, verified_by, verified_at
+                                       FROM dokimasia.payment_anchors
+                                       WHERE mailbox = %s
+                                         AND lower(coalesce(from_addr, '')) <> %s
+                                         AND (lower(coalesce(from_addr, '')) LIKE %s
+                                              OR lower(coalesce(from_addr, '')) LIKE %s)
+                                       ORDER BY verified_at DESC
+                                       LIMIT 20""",
+                                    (self.mailbox, from_addr, f"%@{_pa_tenant_reg}", f"%@%.{_pa_tenant_reg}"),
+                                )
+                            dom_anchors_raw: list[tuple[int, float, dict[str, Any]]] = []
+                            for drow in cur.fetchall() or ():
+                                dvals = _row_values(drow)
+                                d_from, d_iban, d_by, d_at = dvals[:4]
+                                d_from_s = str(d_from or "").strip().lower()
+                                if not d_from_s or d_from_s == from_addr or "@" not in d_from_s:
+                                    continue
+                                d_cand_dom = d_from_s.rsplit("@", 1)[-1].strip().rstrip(".")
+                                if features.tenant_registrable_domain(d_cand_dom) != _pa_tenant_reg:
+                                    continue
+                                d_state = (
+                                    str(dvals[4] or "verified").strip().lower()
+                                    if has_trust_state and len(dvals) >= 5
+                                    else bills.anchor_trust_state({"verified_by": d_by})
+                                )
+                                d_rev = dvals[5] if has_trust_state and len(dvals) >= 6 else None
+                                prio = 0 if d_state == "revoked" else (1 if d_state == "verified" else 2)
+                                dom_anchors_raw.append((
+                                    prio,
+                                    -(float(d_at) if d_at is not None else 0.0),
+                                    {
+                                        "iban_ref": self._opaque_iban_handle(d_iban),
+                                        "trust_state": d_state[:16],
+                                        "from_addr_role": _sibling_role_label(d_from_s),
+                                        "verified_by": str(d_by or "")[:40],
+                                        "verified_at": round(float(d_at), 1) if d_at is not None else None,
+                                        "revoked_at": round(float(d_rev), 1) if d_rev is not None else None,
+                                    },
+                                ))
+                            if dom_anchors_raw:
+                                dom_anchors_raw.sort(key=lambda item: (item[0], item[1]))
+                                out["domain_payment_anchors"] = [item[2] for item in dom_anchors_raw[:8]]
             except Exception:
                 _safe_rollback(getattr(self.store, "db", None))
+
+            if (
+                not pg_pa_ok
+                and _pa_tenant_reg
+                and "." in _pa_tenant_reg
+                and not _pa_shared_dom
+                and hasattr(self.store, "domain_payment_anchors")
+            ):
+                try:
+                    sib_rows = self.store.domain_payment_anchors(from_addr, _pa_tenant_reg) or ()
+                    dom_anchors_fb: list[tuple[int, float, dict[str, Any]]] = []
+                    for srow in sib_rows:
+                        if not isinstance(srow, dict):
+                            continue
+                        s_state = bills.anchor_trust_state(srow)
+                        s_at = srow.get("verified_at")
+                        s_rev = srow.get("revoked_at")
+                        prio = 0 if s_state == "revoked" else (1 if s_state == "verified" else 2)
+                        dom_anchors_fb.append((
+                            prio,
+                            -(float(s_at) if s_at is not None else 0.0),
+                            {
+                                "iban_ref": self._opaque_iban_handle(srow.get("iban")),
+                                "trust_state": s_state[:16],
+                                "from_addr_role": _sibling_role_label(srow.get("from_addr")),
+                                "verified_by": str(srow.get("verified_by") or "")[:40],
+                                "verified_at": round(float(s_at), 1) if s_at is not None else None,
+                                "revoked_at": round(float(s_rev), 1) if s_rev is not None else None,
+                            },
+                        ))
+                    if dom_anchors_fb:
+                        dom_anchors_fb.sort(key=lambda item: (item[0], item[1]))
+                        out["domain_payment_anchors"] = [item[2] for item in dom_anchors_fb[:8]]
+                except Exception:
+                    pass
 
         # 8. Live human review feedback (`dokimasia.decision_review_result`)
         if from_addr:
@@ -2057,6 +2182,12 @@ class ToolBelt:
             "anchors_n": len(pay.get("anchors") or ()),
             "uncertain": bool(pay.get("uncertain")),
         }
+        anchor_scope = str(pay.get("anchor_scope") or "").strip().lower()
+        if anchor_scope in ("exact_sender", "domain_sibling", "none"):
+            payment_summary["anchor_scope"] = anchor_scope
+        sib_verified_n = len(pay.get("sibling_verified_anchors") or ())
+        if sib_verified_n > 0:
+            payment_summary["sibling_verified_anchors_n"] = sib_verified_n
         pay_source = str(pay.get("source") or "").strip().lower()
         if pay_source in ("received_body", "received_attachment", "received_mixed"):
             payment_summary["source"] = pay_source
@@ -3434,6 +3565,11 @@ def verify_evidence_contract(
             if isinstance(ev.get("baselines"), dict)
             else None
         )
+        _live_dom_anchors = (
+            (ev.get("baselines") or {}).get("domain_payment_anchors")
+            if isinstance(ev.get("baselines"), dict)
+            else None
+        )
         _msg_iban_handles: set[str] = set()
         for _a in (pay.get("accounts") or ()):
             _raw_a = _a.get("iban") if isinstance(_a, dict) else _a
@@ -3460,7 +3596,16 @@ def verify_evidence_contract(
                         _revoked_handles.add(_ref)
                 elif _st == "verified" and _ref:
                     _verified_handles.add(_ref)
-        _live_anchor_revoked = bool(
+        _dom_revoked_handles: set[str] = set()
+        if isinstance(_live_dom_anchors, (list, tuple)):
+            for _danchor in _live_dom_anchors:
+                if not isinstance(_danchor, dict):
+                    continue
+                _dst = str(_danchor.get("trust_state") or "").strip().lower()
+                _dref = str(_danchor.get("iban_ref") or "").strip().lower()
+                if _dst == "revoked" and _dref:
+                    _dom_revoked_handles.add(_dref)
+        _live_exact_anchor_revoked = bool(
             _msg_iban_handles
             and _has_any_revoked
             and (
@@ -3468,6 +3613,11 @@ def verify_evidence_contract(
                 or any(_h not in _verified_handles for _h in _msg_iban_handles)
             )
         )
+        _live_domain_anchor_revoked = bool(
+            _msg_iban_handles
+            and any(_h in _dom_revoked_handles for _h in _msg_iban_handles)
+        )
+        _live_anchor_revoked = bool(_live_exact_anchor_revoked or _live_domain_anchor_revoked)
         if review_trace.guard("payment_anchor_changed", bool(pay.get("changed") or _live_anchor_revoked)):
             yield "payment_anchor_changed"
         # An unresolved conversation pivot contradicts a safe clearance across every route.
@@ -3476,8 +3626,27 @@ def verify_evidence_contract(
         # A5 safe default: Stage-1 asks remain authoritative for all vetoes; if Stage 2
         # independently reports a material sensitive ask missed in Stage 1 (e.g. hidden in
         # the body tail) while returning `safe`, refuse silent clearance (keep_human).
+        # Narrow exception: when Stage 1 already identified a structured, non-truncated
+        # autopay/prepaid bill (with invoice data or extracted accounts and no change/pivot),
+        # Stage 2 setting asks_for.payment=True is a rubric overlap rather than a missed
+        # hidden ask; let execution proceed to the authoritative downstream payment/IBAN gates.
+        _p1_autopay_structured = bool(
+            verdict_obj is not None
+            and str(getattr(verdict_obj, "category", "") or "").strip().lower() == "bill"
+            and str(getattr(verdict_obj, "payment_kind", "") or "").strip().lower() == "autopay_or_prepaid"
+            and (
+                bills.has_invoice_data(getattr(verdict_obj, "bill", None))
+                or bool(pay.get("accounts"))
+            )
+            and not sig.get("body_truncated_phase1")
+            and not pay.get("body_truncated")
+            and not pay.get("changed")
+            and not inv.get("pivot_detected")
+        )
         unverified_inv_sensitive_ask = any(
-            inv_asks.get(k) is True and not asks.get(k)
+            inv_asks.get(k) is True
+            and not asks.get(k)
+            and not (k == "payment" and _p1_autopay_structured)
             for k in MATERIAL_CONFLICT_ASKS
         )
         if review_trace.guard("unresolved_sensitive_ask", unverified_inv_sensitive_ask):
@@ -4752,8 +4921,8 @@ def build_investigator_system_prompt(
         + "Before returning `verdict: \"safe\"`, run at least one read-only grounding tool (such as get_sender_history, get_thread_history, get_baselines_and_payments, get_org_peer_history, or get_passive_domain_intel) that returns real observed evidence (empty history alone adds no positive proof).\n"
         + "For `evidence_refs`, cite ONLY verifiable tokens tied to this investigation: observed `deterministic_signal_codes`, `auth:<key>=<value>` (e.g. `auth:dmarc=pass`), `ct:<domain>`, or `rdap:<domain>`.\n"
         + f"For a first-time IBAN (when `payment.changed` is false and `payment.accounts_n == 1` with no existing anchor), set `iban_context_logical: true` ONLY when the IBAN logically fits an authentic ongoing conversation or legitimate business billing context after verifying sender/thread/domain history{iban_404_note}; set `iban_context_logical: false` whenever the IBAN is unexpected, cold/illogical for the conversation, contradicted on the sender's website, or changed.\n"
-        + "For `asks_for`, always emit all 7 boolean keys explicitly: set `\"payment\": true` ONLY for concrete payment obligations, open invoices, IBAN/account transfer instructions, payment links/Tikkie/iDEAL checkouts, or ad-hoc payment demands.\n"
-        + "Set `\"payment\": false` for passive financial notices and voluntary promotional/fundraising/donation CTAs in marketing newsletters (use `\"paid_service\": true` for commercial paid-service offers).\n"
+        + "For `asks_for`, always emit all 7 boolean keys explicitly: set `\"payment\": true` ONLY when the message requests a concrete manual payment action (manually transferring funds to an IBAN/account, clicking a payment link/Tikkie/iDEAL checkout, or fulfilling an open manual payment instruction).\n"
+        + "Set `\"payment\": false` for passive financial notices with no requested manual payment action — including automatic direct debit (autopay / automatische incasso), already paid / prepaid invoices, administrative statements, cost summaries, and voluntary promotional/fundraising/donation CTAs in marketing newsletters (use `\"paid_service\": true` for commercial paid-service offers).\n"
         + "\nRespond with EXACTLY ONE raw JSON object per turn (no markdown code fences, no surrounding prose, never two JSON objects in one turn; escape all internal double quotes (\\\") inside string values or use single quotes inside prose) using one of these two schemas:\n"
         "Tool call:\n"
         "{\"action\": \"call_tool\", \"tool\": \"<tool_name>\", \"args\": {}}\n"

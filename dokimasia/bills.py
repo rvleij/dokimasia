@@ -118,6 +118,22 @@ def payment_auth_satisfied(auth: dict | None, *, verified_anchor_match: bool = F
     return False
 
 
+def sibling_anchor_auth_satisfied(auth: dict | None) -> bool:
+    """Strong authentication gate for same-domain sibling payment anchor continuity.
+
+    Requires local submission, DMARC pass, or aligned DKIM pass with non-failing DMARC
+    (never satisfied when DMARC fails or authentication is absent/unaligned).
+    """
+    a = auth if isinstance(auth, dict) else {}
+    if a.get("local_submission") or a.get("local_mta_injected"):
+        return True
+    if a.get("dmarc") == "fail":
+        return False
+    if a.get("dmarc") == "pass":
+        return True
+    return bool(a.get("dkim") == "pass" and a.get("dkim_aligned") is True)
+
+
 def is_passive_iban(verdict, payment: dict | None = None) -> bool:
     """True when a single unquoted body IBAN appears in a non-bill, non-payment-ask message.
 
@@ -231,7 +247,16 @@ def _norm_iban(raw: object) -> str:
     return "".join(str(raw or "").split()).upper()
 
 
-def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
+def payment_deviation(
+    accounts,
+    anchors,
+    *,
+    mailbox,
+    from_addr,
+    message_id,
+    sibling_anchors=None,
+    sibling_auth_ok: bool = False,
+):
     verified: set[str] = set()
     observed: set[str] = set()
     revoked: set[str] = set()
@@ -249,7 +274,29 @@ def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
     # Verified takes precedence over observed/revoked; revoked always beats unverified observed.
     observed -= (verified | revoked)
     revoked -= verified
+    has_exact_anchors = bool(verified or observed or revoked)
     active_continuity = verified | observed
+
+    # Parse domain-sibling anchors (caller enforces non-shared business domain).
+    # Only explicitly `verified` sibling anchors may provide continuity; any `revoked`
+    # sibling anchor on the domain ALWAYS dominates and fails closed.
+    sib_verified_map: dict[str, set[str]] = {}
+    sib_revoked: set[str] = set()
+    for r in (sibling_anchors or ()):
+        norm = _norm_iban(r.get("iban") if isinstance(r, dict) else r)
+        if not norm:
+            continue
+        state = anchor_trust_state(r)
+        if state == "revoked":
+            sib_revoked.add(norm)
+        elif state == "verified":
+            src_addr = str((r.get("from_addr") if isinstance(r, dict) else "") or "").strip().lower()
+            sib_verified_map.setdefault(norm, set())
+            if src_addr:
+                sib_verified_map[norm].add(src_addr)
+    for rev_iban in sib_revoked:
+        sib_verified_map.pop(rev_iban, None)
+    sib_verified = set(sib_verified_map.keys())
 
     normalized = [
         _norm_iban(r.get("iban")) if isinstance(r, dict) else ""
@@ -257,7 +304,9 @@ def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
     ]
     has_missing_iban = any(not norm for norm in normalized)
     distinct_ibans = {norm for norm in normalized if norm}
-    revoked_hits = sorted(distinct_ibans & revoked)
+    sib_revoked_hits = sorted(distinct_ibans & sib_revoked)
+    revoked_hits = sorted((distinct_ibans & revoked) | set(sib_revoked_hits))
+    effective_revoked = revoked | set(sib_revoked_hits)
     unknown_set = (distinct_ibans - active_continuity) if active_continuity else set()
     unknown = sorted(unknown_set | set(revoked_hits))
     quote_conflict = any(
@@ -285,14 +334,42 @@ def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
         uncertain_reason = "missing_iban"
     else:
         uncertain_reason = ""
-    if verified:
+
+    sibling_verified_matched: list[str] = []
+    sibling_anchor_sources: list[str] = []
+    if (
+        not has_exact_anchors
+        and sibling_auth_ok is True
+        and not revoked_hits
+        and not uncertain
+        and distinct_ibans
+        and all(valid_iban(i) for i in distinct_ibans)
+        and distinct_ibans.issubset(sib_verified)
+    ):
+        sibling_verified_matched = sorted(distinct_ibans)
+        sibling_anchor_sources = sorted(
+            {addr for ib in sibling_verified_matched for addr in sib_verified_map.get(ib, ()) if addr}
+        )[:5]
+
+    verified_unrevoked = verified - set(sib_revoked_hits)
+    if verified_unrevoked:
         anchor_status = "verified"
-    elif observed:
+        anchor_scope = "exact_sender"
+    elif observed and not sib_revoked_hits:
         anchor_status = "observed"
+        anchor_scope = "exact_sender"
     elif revoked:
         anchor_status = "revoked"
+        anchor_scope = "exact_sender"
+    elif sibling_verified_matched:
+        anchor_status = "verified"
+        anchor_scope = "domain_sibling"
+    elif sib_revoked_hits:
+        anchor_status = "revoked"
+        anchor_scope = "domain_sibling"
     else:
         anchor_status = "missing"
+        anchor_scope = "none"
 
     if revoked_hits:
         explanation = "ingetrokken betaalrekening aangetroffen; handmatige controle vereist"
@@ -307,13 +384,16 @@ def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
             f"meerdere verschillende IBANs ({len(distinct_ibans)}) in hetzelfde bericht; "
             "handmatige controle vereist (automatisch vastleggen uitgeschakeld)"
         )
-    elif verified:
+    elif verified_unrevoked:
         explanation = "geen onbekend IBAN"
+    elif sibling_verified_matched:
+        explanation = "geverifieerd betaalanker op hetzelfde geauthenticeerde domein"
     elif observed:
         explanation = "eerder geobserveerd betaalanker (nog niet expliciet geverifieerd)"
     else:
         explanation = "geen geverifieerd betaalanker; wijziging niet vast te stellen"
 
+    effective_verified = sorted(verified_unrevoked | set(sibling_verified_matched))
     out = dict(
         mailbox=mailbox,
         from_addr=from_addr,
@@ -326,9 +406,10 @@ def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
             else "received_body"
         ),
         anchor_status=anchor_status,
-        anchors=sorted(verified),
+        anchor_scope=anchor_scope,
+        anchors=effective_verified,
         observed_anchors=sorted(observed),
-        revoked_anchors=sorted(revoked),
+        revoked_anchors=sorted(effective_revoked),
         revoked_match=bool(revoked_hits),
         quote_conflict=quote_conflict,
         accounts=accounts,
@@ -337,6 +418,9 @@ def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
         uncertain=uncertain,
         explanation=explanation,
     )
+    if sibling_verified_matched:
+        out["sibling_verified_anchors"] = sibling_verified_matched
+        out["sibling_anchor_sources"] = sibling_anchor_sources
     if uncertain_reason:
         out["uncertain_reason"] = uncertain_reason
     return out

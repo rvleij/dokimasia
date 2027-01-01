@@ -1226,6 +1226,174 @@ class TestWorkerReviewVerifyReadOnlyImap(unittest.TestCase):
         self.assertEqual(doc["items"]["5:11"]["folder"], "Junk")
         self.assertEqual(doc["items"]["5:12"]["outcome"], "moved_message_missing_in_review")
 
+    def test_verify_moved_reviews_tolerates_missing_legacy_folder_and_respects_missing_ttl(self):
+        import imaplib
+        from dokimasia import worker_jobs as wj
+
+        now = 1_750_000_000.0
+        written_meta: dict[str, str] = {}
+        connect_count = 0
+        selected_calls: list[tuple[str, bool]] = []
+
+        class _FakeConn:
+            def __init__(self, box):
+                self._box = box
+
+            def uid(self, cmd, _unused, _hdr, _field, mid):
+                assert cmd == "SEARCH"
+                if mid == "<in-quar@example.test>" and self._box.current_folder == "AI Quarantine":
+                    return "OK", [b"77"]
+                return "OK", [b""]
+
+        class _FakeBox:
+            def __init__(self, *, missing_folders: set[str]):
+                self.current_folder = None
+                self.conn = _FakeConn(self)
+                self.missing_folders = set(missing_folders)
+                self.closed = False
+
+            def connect(self):
+                nonlocal connect_count
+                connect_count += 1
+
+            def select(self, folder, readonly=False):
+                selected_calls.append((folder, readonly))
+                if folder in self.missing_folders:
+                    raise RuntimeError(f"SELECT {folder} failed: [b\"[NONEXISTENT] Mailbox doesn't exist: {folder}\"]")
+                self.current_folder = folder
+
+            def close(self):
+                self.closed = True
+
+        mail_rows = [
+            {
+                "uid": 20,
+                "uidvalidity": 5,
+                "message_id": "<in-quar@example.test>",
+                "decision_evidence": json.dumps({"result": {"copied": True, "moved": True, "folder": "AI Reviewed"}}),
+                "first_seen": now - 1000,
+            },
+            {
+                "uid": 21,
+                "uidvalidity": 5,
+                "message_id": "<gone@example.test>",
+                "decision_evidence": json.dumps({"result": {"copied": True, "moved": True, "folder": "AI Reviewed"}}),
+                "first_seen": now - 900,
+            },
+        ]
+
+        class _FakeCur:
+            def __init__(self):
+                self._one = None
+                self._all = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                if s.startswith("SELECT v FROM dokimasia.meta"):
+                    self._one = {"v": written_meta[params[0]]} if params[0] in written_meta else None
+                elif s.startswith("SELECT uid, uidvalidity"):
+                    self._all = list(mail_rows)
+                elif s.startswith("INSERT INTO dokimasia.meta"):
+                    written_meta[params[0]] = params[1]
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return self._all
+
+        class _FakePgConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def cursor(self, **kw):
+                return _FakeCur()
+
+            def commit(self):
+                pass
+
+        fake_pg = types.SimpleNamespace(connect=lambda *a, **k: _FakePgConn())
+        fake_extras = types.SimpleNamespace(RealDictCursor=object)
+        cfg = types.SimpleNamespace(
+            imap=types.SimpleNamespace(host="imap.example", port=993, mailbox="user@example.test", password="secret"),
+            folders=types.SimpleNamespace(review="AI Quarantine"),
+        )
+
+        # 1. Legacy "AI Reviewed" and "Trash" do not exist on IMAP -> must NOT raise RuntimeError!
+        with mock.patch.dict(os.sys.modules, {"psycopg2": fake_pg, "psycopg2.extras": fake_extras}):
+            res1 = wj.verify_moved_reviews_once(
+                cfg,
+                "postgresql://worker@postgres/dokimasia",
+                now=now,
+                mailbox_factory=lambda _cfg: _FakeBox(missing_folders={"AI Reviewed", "Trash"}),
+            )
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["checked"], 2)
+            self.assertEqual(connect_count, 1)
+            doc1 = json.loads(written_meta["review_verify:user@example.test"])
+            self.assertEqual(doc1["checked_at"], round(now, 3))
+            self.assertEqual(doc1["items"]["5:20"]["outcome"], "review_verified")
+            self.assertEqual(doc1["items"]["5:20"]["folder"], "AI Quarantine")
+            self.assertEqual(doc1["items"]["5:21"]["outcome"], "moved_message_missing_in_review")
+            self.assertNotIn("folder_missing", doc1["items"]["5:21"])
+
+            # 2. Second run 5 minutes later MUST reuse cached missing-item TTL without re-connecting to IMAP!
+            res2 = wj.verify_moved_reviews_once(
+                cfg,
+                "postgresql://worker@postgres/dokimasia",
+                now=now + 300.0,
+                mailbox_factory=lambda _cfg: _FakeBox(missing_folders={"AI Reviewed", "Trash"}),
+            )
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["checked"], 0)
+            self.assertEqual(connect_count, 1)
+            doc2 = json.loads(written_meta["review_verify:user@example.test"])
+            self.assertEqual(doc2["checked_at"], round(now + 300.0, 3))
+
+            # 3. After REVIEW_VERIFY_MISSING_TTL_S expires, re-checks IMAP; when ALL quarantine folders are missing, sets folder_missing=True
+            res3 = wj.verify_moved_reviews_once(
+                cfg,
+                "postgresql://worker@postgres/dokimasia",
+                now=now + wj.REVIEW_VERIFY_MISSING_TTL_S + 10.0,
+                mailbox_factory=lambda _cfg: _FakeBox(missing_folders={"AI Quarantine", "AI Reviewed", "Junk", "Trash"}),
+            )
+            self.assertTrue(res3["ok"])
+            self.assertEqual(res3["checked"], 2)
+            self.assertEqual(connect_count, 2)
+            doc3 = json.loads(written_meta["review_verify:user@example.test"])
+            self.assertEqual(doc3["items"]["5:21"]["outcome"], "moved_message_missing_in_review")
+            self.assertTrue(doc3["items"]["5:21"].get("folder_missing"))
+
+            # 4. If NO folders (not even INBOX) can be selected, MUST raise RuntimeError
+            with self.assertRaises(RuntimeError) as ctx_none:
+                wj._verify_review_location_ro(
+                    _FakeBox(missing_folders={"AI Quarantine", "AI Reviewed", "Junk", "Trash", "INBOX"}),
+                    "<any@example.test>",
+                    review_folder="AI Reviewed",
+                )
+            self.assertEqual(str(ctx_none.exception), "review_verify_no_selectable_folders")
+            self.assertEqual(wj._safe_review_verify_error_reason(ctx_none.exception), "no_selectable_folders")
+
+        # 5. Genuine IMAP transport / auth errors still propagate cleanly and map to safe reason codes
+        class _AbortBox:
+            def select(self, folder, readonly=False):
+                raise imaplib.IMAP4.abort("socket EOF with secret-token-12345")
+
+        with self.assertRaises(imaplib.IMAP4.abort) as ctx_abort:
+            wj._verify_review_location_ro(_AbortBox(), "<mid@example.test>", review_folder="AI Quarantine")
+        reason = wj._safe_review_verify_error_reason(ctx_abort.exception)
+        self.assertEqual(reason, "imap_abort")
+        self.assertNotIn("secret-token-12345", reason)
+
 
 if __name__ == "__main__":
     unittest.main()

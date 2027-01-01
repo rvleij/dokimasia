@@ -500,11 +500,60 @@ def review_context(cur, d, row):
                 cands = cur.fetchall()
                 if (len(cands) == 1
                         and (cands[0]['from_addr'], cands[0]['message_id']) == (row['from_addr'], row['message_id'])):
-                    d['anchor_candidate'] = {
+                    cand_entry = {
                         'iban': cands[0]['iban'],
                         'from_addr': cands[0]['from_addr'],
                         'message_id': cands[0]['message_id'],
                     }
+                    cand_from = str(cands[0]['from_addr'] or '').strip().lower()
+                    cand_iban = ''.join(str(cands[0]['iban'] or '').split()).upper()
+                    cand_dom = cand_from.rsplit('@', 1)[-1].strip().rstrip('.') if '@' in cand_from else ''
+                    if cand_dom and cand_iban:
+                        from . import baseline as _baseline, bills as _bills, features as _features
+                        cand_reg = _features.tenant_registrable_domain(cand_dom)
+                        is_shared_cand = any(
+                            bool(d) and (
+                                _baseline.is_shared_sender_domain(d)
+                                or _features.is_shared_mailbox_domain(d)
+                            )
+                            for d in (cand_dom, cand_reg)
+                        )
+                        if cand_reg and '.' in cand_reg and not is_shared_cand:
+                            cur.execute('SAVEPOINT anchor_cand_sib')
+                            try:
+                                cur.execute("SELECT to_regclass('portal_payment_anchors') IS NOT NULL AS has_pa")
+                                pa_chk = cur.fetchone()
+                                if pa_chk and pa_chk['has_pa']:
+                                    cur.execute(
+                                        "SELECT * FROM portal_payment_anchors "
+                                        "WHERE lower(mailbox)=lower(%s) "
+                                        "AND lower(from_addr)<>lower(%s) "
+                                        "AND upper(regexp_replace(iban, '\\s+', '', 'g'))=%s "
+                                        "ORDER BY verified_at DESC LIMIT 20",
+                                        (box, cand_from, cand_iban),
+                                    )
+                                    sib_verified_from = ''
+                                    sib_revoked_dom = False
+                                    for srow in cur.fetchall() or ():
+                                        s_addr = str(srow.get('from_addr') or '').strip().lower()
+                                        if not s_addr or s_addr == cand_from or '@' not in s_addr:
+                                            continue
+                                        s_dom = s_addr.rsplit('@', 1)[-1].strip().rstrip('.')
+                                        if _features.tenant_registrable_domain(s_dom) != cand_reg:
+                                            continue
+                                        s_state = _bills.anchor_trust_state(dict(srow))
+                                        if s_state == 'revoked':
+                                            sib_revoked_dom = True
+                                            break
+                                        if s_state == 'verified' and not sib_verified_from:
+                                            sib_verified_from = str(srow.get('from_addr') or '').strip()
+                                    if sib_verified_from and not sib_revoked_dom:
+                                        cand_entry['sibling_verified_from'] = sib_verified_from
+                            except (psycopg2.errors.UndefinedTable, psycopg2.errors.InsufficientPrivilege):
+                                cur.execute('ROLLBACK TO SAVEPOINT anchor_cand_sib')
+                            finally:
+                                cur.execute('RELEASE SAVEPOINT anchor_cand_sib')
+                    d['anchor_candidate'] = cand_entry
                     d['basis_reports'].append(d['anchor_candidate'])
         except (psycopg2.errors.UndefinedTable, psycopg2.errors.InsufficientPrivilege):
             cur.execute('ROLLBACK TO SAVEPOINT anchor_cand')

@@ -217,10 +217,13 @@ def build_job_payload(
             break
     raw_source = str(pay.get("source") or "").strip().lower()
     safe_source = raw_source if raw_source in ("received_body", "received_attachment", "received_mixed") else ""
+    raw_anchor_scope = str(pay.get("anchor_scope") or "").strip().lower()
+    safe_anchor_scope = raw_anchor_scope if raw_anchor_scope in ("exact_sender", "domain_sibling", "none") else ""
     safe_payment = {
         "changed": pay.get("changed") is True,
         "has_invoice_data": snapshot.get("has_invoice_data") is True,
         "anchor_status": str(pay.get("anchor_status") or ""),
+        **({"anchor_scope": safe_anchor_scope} if safe_anchor_scope else {}),
         "uncertain": bool(pay.get("uncertain")),
         **(
             {"uncertain_reason": str(pay.get("uncertain_reason"))}
@@ -232,6 +235,11 @@ def build_job_payload(
         "anchors": list(pay.get("anchors") or ())[:evidence.PAYMENT_LIMIT],
         "observed_anchors": list(pay.get("observed_anchors") or ())[:evidence.PAYMENT_LIMIT],
         "revoked_anchors": list(pay.get("revoked_anchors") or ())[:evidence.PAYMENT_LIMIT],
+        **(
+            {"sibling_verified_anchors": list(pay.get("sibling_verified_anchors") or ())[:evidence.PAYMENT_LIMIT]}
+            if pay.get("sibling_verified_anchors")
+            else {}
+        ),
         "revoked_match": bool(pay.get("revoked_match")),
         "accounts": accounts,
         # payment_deviation returns strings. Never retain a new raw identifier
