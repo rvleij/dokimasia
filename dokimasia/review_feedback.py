@@ -224,8 +224,26 @@ def preview(d, source, *, allow_learning=True):
             if isinstance(cand, dict) and cand.get('iban') and sender:
                 from . import bills
                 iban_fmt = bills.format_iban(cand['iban'])
-                a_label = i18n.t('review.anchor.label', lang=lang, iban=iban_fmt)
-                a_text = i18n.t('review.anchor.text', lang=lang, iban=iban_fmt, sender=sender, mailbox=d['mailbox'])
+                sibling_from = str(cand.get('sibling_verified_from') or '').strip()
+                if sibling_from:
+                    a_label = i18n.t(
+                        'review.anchor.sibling_label',
+                        lang=lang,
+                        iban=iban_fmt,
+                        sibling_sender=sibling_from,
+                        sender=sender,
+                    )
+                    a_text = i18n.t(
+                        'review.anchor.sibling_text',
+                        lang=lang,
+                        iban=iban_fmt,
+                        sibling_sender=sibling_from,
+                        sender=sender,
+                        mailbox=d['mailbox'],
+                    )
+                else:
+                    a_label = i18n.t('review.anchor.label', lang=lang, iban=iban_fmt)
+                    a_text = i18n.t('review.anchor.text', lang=lang, iban=iban_fmt, sender=sender, mailbox=d['mailbox'])
                 effects['review_valid_anchor'] = dict(
                     label=a_label,
                     outcome='no_learning',

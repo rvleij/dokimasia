@@ -664,6 +664,117 @@ class PaymentAnchorPortalPgTests(DecisionFixture, unittest.TestCase):
                 self.assertEqual(res["choice"], "review_valid_anchor")
                 self.query("TRUNCATE payment_anchors")
 
+    def test_sibling_verified_from_portal_card_copy_rls_and_safety(self):
+        sib_sender = "onboarding@acme-property.example"
+        bill_sender = "billing@acme-property.example"
+        # Seed verified anchor on sibling address in ROBIN's mailbox
+        self.query(
+            "INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at,trust_state) "
+            "VALUES(%s,%s,%s,'portal:robin','<onboard@acme-property.example>',%s,'verified')",
+            ("robin@example.com", sib_sender, IBAN_FLEVO, time.time() - 3600),
+        )
+        ident = self._seed_mail_decision(
+            uid=950,
+            mailbox="robin@example.com",
+            sender=bill_sender,
+            mid="<bill-950@acme-property.example>",
+            dmarc="pass",
+            obs_ibans=[(IBAN_FLEVO, "received_body")],
+        )
+        actor = decisions.actor_for(ROBIN, SECRET)
+
+        # Under dokimasia_cards: anchor_candidate carries sibling_verified_from and renders localized copy
+        d = None
+        for lang_code, label_snip, text_snip in (
+            ("en", f"already verified for {sib_sender}", f"already verified for {sib_sender}"),
+            ("nl", f"al geverifieerd voor {sib_sender}", f"al geverifieerd voor {sib_sender}"),
+            ("de", f"bereits für {sib_sender} verifiziert", f"bereits für {sib_sender}"),
+        ):
+            with self.subTest(lang=lang_code), patch("dokimasia.i18n.active_language", return_value=lang_code):
+                with closing(db("dokimasia_cards")) as conn:
+                    d_lang = decision_read.detail(conn, ACL, ROBIN, ident)
+                self.assertIsNotNone(d_lang)
+                self.assertEqual(d_lang["anchor_candidate"]["iban"], IBAN_FLEVO)
+                self.assertEqual(d_lang["anchor_candidate"].get("sibling_verified_from"), sib_sender)
+                choices = d_lang["choices"]
+                self.assertIn("review_valid_anchor", choices)
+                self.assertIn(label_snip, choices["review_valid_anchor"]["label"])
+                self.assertIn(bill_sender, choices["review_valid_anchor"]["label"])
+                self.assertIn(text_snip, choices["review_valid_anchor"]["text"])
+                if lang_code == "en":
+                    d = d_lang
+        self.assertIsNotNone(d)
+
+        # Confirming review_valid_anchor commits exact-sender anchor for billing@
+        valid_basis = review_feedback.basis(SECRET, d, "review_valid_anchor", actor=actor)
+        with closing(db("dokimasia_cards")) as conn:
+            res = decisions.answer(
+                conn, acl=ACL, principal=ROBIN, key=SECRET,
+                decision_id=ident, version=1, action="review_valid_anchor",
+                review_basis=valid_basis,
+            )
+        self.assertEqual(res["state"], "accepted")
+        self.assertEqual(
+            self.query(
+                "SELECT count(*) FROM payment_anchors WHERE mailbox=%s AND from_addr=%s AND iban=%s AND trust_state='verified'",
+                ("robin@example.com", bill_sender, IBAN_FLEVO),
+            ),
+            [(1,)],
+        )
+
+        # Mailbox RLS isolation: ROBIN's sibling anchor MUST NEVER leak to PARTNER's card
+        ident_partner = self._seed_mail_decision(
+            uid=951,
+            mailbox="partner@example.com",
+            sender="invoices@acme-property.example",
+            mid="<bill-951@acme-property.example>",
+            dmarc="pass",
+            obs_ibans=[(IBAN_FLEVO, "received_body")],
+        )
+        with closing(db("dokimasia_cards")) as conn:
+            d_partner = decision_read.detail(conn, ACL, PARTNER, ident_partner)
+        self.assertIsNotNone(d_partner)
+        self.assertEqual(d_partner["anchor_candidate"]["iban"], IBAN_FLEVO)
+        self.assertNotIn("sibling_verified_from", d_partner["anchor_candidate"])
+
+        # Revoked sibling on same domain MUST suppress sibling_verified_from
+        self.query(
+            "INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at,trust_state,revoked_at,revoked_by) "
+            "VALUES(%s,%s,%s,'portal:robin','<rev@acme-property.example>',%s,'revoked',%s,'portal:robin')",
+            ("robin@example.com", "legacy@acme-property.example", IBAN_FLEVO, time.time() - 100, time.time() - 50),
+        )
+        ident_rev = self._seed_mail_decision(
+            uid=952,
+            mailbox="robin@example.com",
+            sender="ar@acme-property.example",
+            mid="<bill-952@acme-property.example>",
+            dmarc="pass",
+            obs_ibans=[(IBAN_FLEVO, "received_body")],
+        )
+        with closing(db("dokimasia_cards")) as conn:
+            d_rev = decision_read.detail(conn, ACL, ROBIN, ident_rev)
+        self.assertIsNotNone(d_rev)
+        self.assertNotIn("sibling_verified_from", d_rev["anchor_candidate"])
+
+        # Shared/freemail domain MUST NEVER populate sibling_verified_from
+        self.query(
+            "INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at,trust_state) "
+            "VALUES(%s,%s,%s,'portal:robin','<gm-1@gmail.com>',%s,'verified')",
+            ("robin@example.com", "alice@gmail.com", IBAN_OTHER, time.time() - 3600),
+        )
+        ident_gm = self._seed_mail_decision(
+            uid=953,
+            mailbox="robin@example.com",
+            sender="bob@gmail.com",
+            mid="<gm-953@gmail.com>",
+            dmarc="pass",
+            obs_ibans=[(IBAN_OTHER, "received_body")],
+        )
+        with closing(db("dokimasia_cards")) as conn:
+            d_gm = decision_read.detail(conn, ACL, ROBIN, ident_gm)
+        self.assertIsNotNone(d_gm)
+        self.assertNotIn("sibling_verified_from", d_gm["anchor_candidate"])
+
 
 if __name__ == "__main__":
     unittest.main()

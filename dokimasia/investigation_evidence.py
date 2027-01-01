@@ -169,7 +169,7 @@ def payment_incomplete(payment):
                 for key in PAYMENT_LISTS)
             or any(
                 key in pay and (not isinstance(pay[key], (list, tuple)) or len(pay[key]) > PAYMENT_LIMIT)
-                for key in ("observed_anchors", "revoked_anchors")
+                for key in ("observed_anchors", "revoked_anchors", "sibling_verified_anchors")
             )
             or any(type(pay.get(key)) is not bool for key in ("changed", "uncertain"))
             or pay.get("anchor_status") not in {"verified", "observed", "revoked", "missing"}

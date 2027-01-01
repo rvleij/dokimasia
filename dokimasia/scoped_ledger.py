@@ -442,6 +442,45 @@ class ScopedLedger:
     def payment_anchors(self, from_addr):
         return self._rows('SELECT * FROM payment_anchors WHERE mailbox=? AND lower(from_addr)=lower(?)',(self._scope(),from_addr))
 
+    def domain_payment_anchors(self, from_addr, registrable_domain):
+        """Return mailbox-scoped payment_anchors for sibling addresses at the same non-shared domain.
+
+        Excludes the exact `from_addr` and strictly verifies `tenant_registrable_domain` in Python
+        so subdomains, case differences, and multi-tenant private suffixes stay safely isolated.
+        """
+        from . import baseline as _baseline, features as _features
+
+        sender = str(from_addr or '').strip().lower()
+        raw_dom = str(registrable_domain or '').strip().lower().rstrip('.')
+        if not raw_dom:
+            return []
+        target_reg = _features.tenant_registrable_domain(raw_dom)
+        if (
+            not target_reg
+            or '.' not in target_reg
+            or _baseline.is_shared_sender_domain(raw_dom)
+            or _features.is_shared_mailbox_domain(raw_dom)
+            or _baseline.is_shared_sender_domain(target_reg)
+            or _features.is_shared_mailbox_domain(target_reg)
+        ):
+            return []
+        scope = self._scope()
+        rows = self._rows(
+            "SELECT * FROM payment_anchors WHERE mailbox=? AND lower(from_addr) != lower(?) "
+            "AND (lower(from_addr) LIKE ? OR lower(from_addr) LIKE ?)",
+            (scope, sender, f'%@{target_reg}', f'%@%.{target_reg}'),
+        )
+        out = []
+        for row in rows:
+            cand = str((row.get('from_addr') if isinstance(row, dict) else '') or '').strip().lower()
+            if not cand or cand == sender or '@' not in cand:
+                continue
+            cand_dom = cand.rsplit('@', 1)[-1].strip().rstrip('.')
+            if _features.tenant_registrable_domain(cand_dom) != target_reg:
+                continue
+            out.append(row)
+        return out
+
     def record_observed_first_iban_anchor(self, from_addr, iban, *, source_message_id, verified_by='observed:investigator_context'):
         """Atomically record a first-time IBAN baseline ONLY when this sender has zero existing anchors.
 

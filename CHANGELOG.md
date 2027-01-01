@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.26.1] — Autopay Ask Alignment, Same-Domain Payment Anchor Continuity & Review-Verify Resilience
+
+[Release notes](docs/releases/v2026.12.26.1.md) · [Upgrade guide](docs/updating.md)
+
+Standard in-place patch upgrade from `v2026.12.26` (Docker Compose >= 2.24.0; no new SQL migrations beyond `036-portal-overview-performance.sql`). Includes 3 pull requests (linked in the release notes).
+
+### Detection & Payment Continuity
+
+- **Stage 1 / Stage 2 `asks_for.payment` rubric alignment on autopay invoices:** Aligned Stage 2's prompt rubric in `dokimasia/investigator.py` with Stage 1 (`dokimasia/classify.py`) so automatic direct-debit (autopay) notices, prepaid invoices, administrative statements, and cost summaries set `asks_for.payment = false`. Narrowed `unresolved_sensitive_ask` to avoid false payment conflicts only when Stage 1 already identified a structured, non-truncated `autopay_or_prepaid` bill with invoice data or extracted accounts and zero anchor changes or pivots, while preserving all downstream payment/IBAN/compound veto gates and keeping `credentials`, `personal_data`, and `off_channel` unconditionally enforced.
+- **Authenticated same-domain sibling payment anchor continuity & Portal context:** Added mailbox-scoped `Store.domain_payment_anchors(...)` (`dokimasia/scoped_ledger.py`), `bills.sibling_anchor_auth_satisfied(...)`, and `sibling_anchors` support in `bills.payment_deviation(...)` for non-shared authenticated business domains (`DMARC=pass`, aligned `DKIM=pass` with non-failing DMARC, or local submission). Exact-sender anchors retain full precedence, domain-wide revocations always dominate fail-closed (including live revocations in Stage 2), `observed` sibling anchors never transfer across addresses, and freemail/shared/multi-tenant domains are excluded. Stage-2 ToolBelt exposes sibling anchors (`domain_payment_anchors`) with opaque handles and redacted role labels, and Portal decision cards surface `sibling_verified_from` via the existing least-privilege `portal_payment_anchors` view with localized English, Dutch, and German confirmation copy.
+
+### Worker Reliability & Log Hygiene
+
+- **Resilient worker `review-verify` across missing folders & cooldown TTL (`dokimasia/worker_jobs.py`):** Tolerated missing or unselectable IMAP folder `SELECT` errors (such as legacy removed `AI Reviewed` folders) in `_verify_review_location_ro()` while continuing across deduplicated `AI Quarantine`, primary, `Junk`, `Trash`, and `INBOX` folders, recording `folder_missing=True` when all quarantine folders are absent, and still raising on zero selectable folders or genuine IMAP transport/auth/`SEARCH` failures. Added a 6-hour cooldown TTL (`REVIEW_VERIFY_MISSING_TTL_S`) for `moved_message_missing_in_review` entries and redacted stage reason codes in worker error logs.
+- **Non-blocking attachment coverage log hygiene (`dokimasia/main.py`):** Logged `WARNING: attachment payment coverage incomplete:` only for blocking gaps (`attachment_channel.has_blocking_coverage_gap(...)`), demoting benign non-blocking attachment buckets (such as `application/xml` e-invoices alongside PDFs) to `DEBUG` without altering stored `attachment_coverage` evidence.
+
+### Documentation
+
+- **Release template & v2026.12.26 documentation refresh:** Captured the plain-language, fictional `.example` release-note style in `docs/releases/TEMPLATE.md` and refreshed architecture, decision-flow, security, and commercial comparison documentation for `v2026.12.26`.
+
+---
+
 ## [2026.12.26] — Sharper Investigation Grounding, Native Anthropic Claude Support, Smarter Stage-2 Queues & Faster Portal Overviews
 
 [Release notes](docs/releases/v2026.12.26.md) · [Upgrade guide](docs/updating.md)

@@ -18,7 +18,7 @@ import signal
 import sys
 import time
 
-from . import actions, bills, card_intents, catchup, classify, clawback, escalation, features, policy, public_intel
+from . import actions, attachment_channel, bills, card_intents, catchup, classify, clawback, escalation, features, policy, public_intel
 from . import baseline as baseline_mod
 from . import decision_trace as trace, intake_trace
 from . import fp_domains
@@ -492,17 +492,45 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                 if prev["quoted"] != item["quoted"] or item.get("quote_conflict"):
                     prev["quote_conflict"] = True
                 prev["quoted"] = bool(prev["quoted"] or item["quoted"])
+    raw_from_dom = str(facts.get('from_domain') or facts.get('registrable_domain') or '').strip().lower().rstrip('.')
+    from_tenant_reg = features.tenant_registrable_domain(raw_from_dom) if raw_from_dom else ''
+    icann_from_reg = str(facts.get('registrable_domain') or '').strip().lower().rstrip('.')
+    is_shared_pay_dom = bool(facts.get('freemail')) or any(
+        bool(d) and (baseline_mod.is_shared_sender_domain(d) or features.is_shared_mailbox_domain(d))
+        for d in (raw_from_dom, from_tenant_reg, icann_from_reg)
+    )
+    sibling_anchors = (
+        store.domain_payment_anchors(facts['from_addr'], from_tenant_reg)
+        if (
+            facts.get('from_addr')
+            and from_tenant_reg
+            and not is_shared_pay_dom
+            and hasattr(store, 'domain_payment_anchors')
+        )
+        else []
+    )
+    sibling_auth_ok = bool(not is_shared_pay_dom and bills.sibling_anchor_auth_satisfied(auth))
     payment = bills.payment_deviation(
-        list(body_accounts.values()) + attachment_accounts, store.payment_anchors(facts['from_addr']),
-        mailbox=cfg.imap.mailbox, from_addr=facts['from_addr'], message_id=message_id)
+        list(body_accounts.values()) + attachment_accounts,
+        store.payment_anchors(facts['from_addr']),
+        mailbox=cfg.imap.mailbox,
+        from_addr=facts['from_addr'],
+        message_id=message_id,
+        sibling_anchors=sibling_anchors,
+        sibling_auth_ok=sibling_auth_ok,
+    )
     payment['attachment_coverage'] = attachment_coverage
     if payment_body["truncated"]:
         payment['body_truncated'] = True
     intake_trace.payment_anchor(payment)
-    gaps = [r for r in attachment_coverage if r['status'] != 'ok']
-    if gaps:
+    gaps = [r for r in attachment_coverage if r.get('status') != 'ok']
+    if attachment_channel.has_blocking_coverage_gap(attachment_coverage):
+        blocking_gaps = [r for r in gaps if attachment_channel.is_blocking_coverage_entry(r)]
         log.warning('attachment payment coverage incomplete: %s',
-                    ','.join(r['status'] for r in gaps))
+                    ','.join(str(r.get('status') or '') for r in blocking_gaps))
+    elif gaps:
+        log.debug('attachment payment coverage non-blocking entries: %s',
+                  ','.join(f"{r.get('status')}:{r.get('mime_bucket', '')}" for r in gaps))
     # Decouple deterministic sensor scanning (LINK_SCAN_LIMIT) from prompt display (cfg.limits.max_links)
     # while keeping a look-ahead item so truncation past the deterministic scan ceiling stays fail-closed.
     scan_limit = max(cfg.limits.max_links, features.LINK_SCAN_LIMIT)
