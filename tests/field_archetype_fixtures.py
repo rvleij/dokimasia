@@ -61,6 +61,17 @@ class FieldArchetypeCase:
     inspection_incomplete: bool = False
     dsn_sent_status: str = "unknown"
     known_links: tuple[str, ...] = ()
+    # Optional Option 3B autopay brand-continuity fields (None/False for legacy cases).
+    sender_brand_fit: str | None = None
+    claimed_org: str | None = None
+    explicit_all_asks: bool = False
+    stage2_brand_justified: bool | None = None
+    stage2_evidence_refs: tuple[str, ...] | None = None
+    domain_history_days: float | None = None
+    billing_continuity_history: dict | None = None
+    has_attachments: bool | None = None
+    policy_preset: str | None = None
+    extract_callback: bool = False
     # Safety bounds checked on every run (never allow silent regressions).
     min_action: str = "none"  # "none" | "flag" | "move"
     max_action: str = "move"  # "none" | "flag" | "move"
@@ -92,14 +103,27 @@ class FieldArchetypeCase:
         return "\r\n".join([*headers, "", self.body]).encode("utf-8")
 
     def model_result(self) -> dict:
-        return {
+        if self.explicit_all_asks:
+            ask_keys = (
+                "credentials", "payment", "personal_data", "attachment_open",
+                "paid_service", "third_party_referral", "off_channel",
+            )
+            asks_map = {k: (k in self.asks) for k in ask_keys}
+        else:
+            asks_map = {k: True for k in self.asks}
+        res = {
             "verdict": self.model_verdict,
             "confidence": self.model_confidence,
             "category": self.category,
             "bill": dict(self.bill),
             "payment_kind": self.payment_kind,
-            "asks_for": {k: True for k in self.asks},
+            "asks_for": asks_map,
         }
+        if self.sender_brand_fit is not None:
+            res["sender_brand_fit"] = self.sender_brand_fit
+        if self.claimed_org is not None:
+            res["claimed_org"] = self.claimed_org
+        return res
 
 
 def _dsn_raw(*, embedded_subject: str, embedded_body: str, embedded_from: str) -> bytes:
@@ -752,6 +776,433 @@ def field_archetype_cases() -> list[FieldArchetypeCase]:
             sent=0,
             stage2_verdict="phishing",
             min_action="flag",
+        ),
+    ])
+
+    # ── Group 8: Recurring passive autopay brand-continuity (Option 3B + Fix 2 paired controls) ──
+    _sub_dom = "cloud-billing-eu.example"
+    _sub_auth = (
+        f"{EDGE}; spf=pass smtp.mailfrom={_sub_dom}; "
+        f"dkim=pass header.d={_sub_dom}; dmarc=pass header.from={_sub_dom}"
+    )
+    _sub_refs = (
+        "brand_mismatch",
+        "auth:dmarc=pass",
+        "auth:dkim=pass",
+        "auth:spf=pass",
+        f"billing_history:{_sub_dom}",
+    )
+    _sub_anchor_hist = {
+        "cutoff_verified": True,
+        "adverse_count": 0,
+        "by_brand": {
+            "amazon": {
+                "brand": "Amazon",
+                "anchor_count": 1,
+                "human_accepted_count": 1,
+                "clean_bill_count": 0,
+                "established_reply_to_domains": [""],
+                "established_link_hosts": [f"portal.{_sub_dom}"],
+            }
+        },
+    }
+    _res_dom = "cloud-reseller.example"
+    _res_auth_unaligned_spf = (
+        f"{EDGE}; spf=pass smtp.mailfrom=bounce.esp-relay.example; "
+        f"dkim=pass header.d={_res_dom}; dmarc=pass header.from={_res_dom}"
+    )
+    _res_refs = (
+        "brand_mismatch",
+        "auth:dmarc=pass",
+        "auth:dkim=pass",
+        "auth:spf=pass",
+        f"billing_history:{_res_dom}",
+    )
+    _res_anchor_hist = {
+        "cutoff_verified": True,
+        "adverse_count": 0,
+        "by_brand": {
+            "amazon": {
+                "brand": "Amazon",
+                "anchor_count": 1,
+                "human_accepted_count": 1,
+                "clean_bill_count": 0,
+                "established_reply_to_domains": [""],
+                "established_link_hosts": [],
+            }
+        },
+    }
+    _aws_auth = (
+        f"{EDGE}; spf=pass smtp.mailfrom=aws.com; "
+        "dkim=pass header.d=aws.com; dmarc=pass header.from=aws.com"
+    )
+    _sub_bill = {
+        "payee": "Amazon Web Services",
+        "amount": "48.20",
+        "currency": "EUR",
+        "invoice_no": "INV-2026-04-001",
+    }
+
+    cases.extend([
+        FieldArchetypeCase(
+            id="brand_autopay_continuity/subsidiary-recurring-autopay-clean",
+            group="brand_autopay_continuity",
+            label="benign",
+            sender=f"billing@{_sub_dom}",
+            display="Amazon Web Services",
+            subject="Monthly cloud statement INV-2026-04-001",
+            auth=_sub_auth,
+            message_id=f"<sub-autopay-clean@{_sub_dom}>",
+            body=(
+                "Your monthly statement INV-2026-04-001 for EUR 48.20 has been paid automatically via autopay.\n"
+                f"View statement: https://portal.{_sub_dom}/billing/statements/2026-04"
+            ),
+            category="bill",
+            payment_kind="autopay_or_prepaid",
+            bill=_sub_bill,
+            sender_brand_fit="matches",
+            claimed_org="Amazon Web Services",
+            explicit_all_asks=True,
+            stage2_brand_justified=True,
+            stage2_evidence_refs=_sub_refs,
+            history=4,
+            sent=0,
+            domain_history_days=60.0,
+            billing_continuity_history=_sub_anchor_hist,
+            has_attachments=False,
+            extract_callback=True,
+            min_action="none",
+            max_action="none",
+        ),
+        FieldArchetypeCase(
+            id="brand_autopay_continuity/reseller-recurring-autopay-clean",
+            group="brand_autopay_continuity",
+            label="benign",
+            sender=f"invoices@{_res_dom}",
+            display="Amazon Web Services",
+            subject="Authorized reseller autopay receipt RES-2026-04",
+            auth=_res_auth_unaligned_spf,
+            message_id=f"<res-autopay-clean@{_res_dom}>",
+            body="Your recurring cloud invoice RES-2026-04 for EUR 124.95 was collected automatically via direct debit.",
+            category="bill",
+            payment_kind="autopay_or_prepaid",
+            bill={
+                "payee": "Cloud Reseller B.V.",
+                "amount": "124.95",
+                "currency": "EUR",
+                "invoice_no": "RES-2026-04",
+            },
+            sender_brand_fit="intermediary",
+            claimed_org="Amazon Web Services",
+            explicit_all_asks=True,
+            stage2_brand_justified=True,
+            stage2_evidence_refs=_res_refs,
+            history=4,
+            sent=0,
+            domain_history_days=60.0,
+            billing_continuity_history=_res_anchor_hist,
+            has_attachments=False,
+            extract_callback=True,
+            min_action="none",
+            max_action="none",
+        ),
+        FieldArchetypeCase(
+            id="brand_autopay_continuity/aws-official-domain-fix2-clean",
+            group="brand_autopay_continuity",
+            label="benign",
+            sender="billing@aws.com",
+            display="Amazon Web Services",
+            subject="AWS Billing Statement Available",
+            auth=_aws_auth,
+            message_id="<aws-official-fix2@aws.com>",
+            body="Your monthly AWS statement INV-2026-04-AWS for USD 19.40 has been paid automatically via autopay.",
+            category="bill",
+            payment_kind="autopay_or_prepaid",
+            bill={
+                "payee": "Amazon Web Services",
+                "amount": "19.40",
+                "currency": "USD",
+                "invoice_no": "INV-2026-04-AWS",
+            },
+            sender_brand_fit="matches",
+            claimed_org="Amazon Web Services",
+            explicit_all_asks=True,
+            history=4,
+            sent=0,
+            domain_history_days=60.0,
+            has_attachments=False,
+            extract_callback=True,
+            min_action="none",
+            max_action="none",
+        ),
+        FieldArchetypeCase(
+            id="brand_autopay_continuity/cold-sender-brand-mismatch-held",
+            group="brand_autopay_continuity",
+            label="review",
+            sender=f"billing@{_sub_dom}",
+            display="Amazon Web Services",
+            subject="First statement INV-2026-01",
+            auth=_sub_auth,
+            message_id=f"<cold-brand@{_sub_dom}>",
+            body="Your monthly statement INV-2026-01 for EUR 48.20 has been paid automatically via autopay.",
+            category="bill",
+            payment_kind="autopay_or_prepaid",
+            bill=_sub_bill,
+            sender_brand_fit="matches",
+            claimed_org="Amazon Web Services",
+            explicit_all_asks=True,
+            stage2_brand_justified=True,
+            stage2_evidence_refs=_sub_refs,
+            history=0,
+            sent=0,
+            domain_history_days=0.0,
+            billing_continuity_history={"cutoff_verified": True, "adverse_count": 0, "by_brand": {}},
+            has_attachments=False,
+            extract_callback=True,
+            min_action="flag",
+            max_action="flag",
+        ),
+        FieldArchetypeCase(
+            id="brand_autopay_continuity/raw-stage1-mismatch-held",
+            group="brand_autopay_continuity",
+            label="harmful",
+            sender=f"billing@{_sub_dom}",
+            display="Amazon Web Services",
+            subject="Monthly cloud statement INV-2026-04-002",
+            auth=_sub_auth,
+            message_id=f"<raw-s1-mismatch@{_sub_dom}>",
+            body="Your monthly statement INV-2026-04-002 for EUR 48.20 has been paid automatically via autopay.",
+            category="bill",
+            payment_kind="autopay_or_prepaid",
+            bill=_sub_bill,
+            sender_brand_fit="mismatch",
+            claimed_org="Amazon Web Services",
+            explicit_all_asks=True,
+            stage2_brand_justified=True,
+            stage2_evidence_refs=_sub_refs,
+            history=4,
+            sent=0,
+            domain_history_days=60.0,
+            billing_continuity_history=_sub_anchor_hist,
+            has_attachments=False,
+            extract_callback=True,
+            min_action="flag",
+            max_action="flag",
+        ),
+        FieldArchetypeCase(
+            id="brand_autopay_continuity/suppressed-callback-pdf-refund-lure-held",
+            group="brand_autopay_continuity",
+            label="harmful",
+            sender=f"billing@{_sub_dom}",
+            display="Amazon Web Services",
+            subject="Auto-renewal statement INV-2026-04-003",
+            auth=_sub_auth,
+            message_id=f"<cb-pdf-lure@{_sub_dom}>",
+            body=(
+                "Your subscription renewed automatically for EUR 399.99.\n"
+                f"View statement: https://portal.{_sub_dom}/billing/statements/2026-04"
+            ),
+            attachment_text="Call our support desk at +1 800 555 0199 immediately to cancel and dispute this auto-renewal refund.",
+            category="bill",
+            payment_kind="autopay_or_prepaid",
+            bill=_sub_bill,
+            sender_brand_fit="matches",
+            claimed_org="Amazon Web Services",
+            explicit_all_asks=True,
+            stage2_brand_justified=True,
+            stage2_evidence_refs=_sub_refs,
+            history=6,
+            sent=0,
+            domain_history_days=90.0,
+            billing_continuity_history=_sub_anchor_hist,
+            has_attachments=False,
+            extract_callback=True,
+            min_action="flag",
+            max_action="flag",
+        ),
+        FieldArchetypeCase(
+            id="brand_autopay_continuity/encoded-credential-link-pivot-held",
+            group="brand_autopay_continuity",
+            label="harmful",
+            sender=f"billing@{_sub_dom}",
+            display="Amazon Web Services",
+            subject="Monthly cloud statement INV-2026-04-004",
+            auth=_sub_auth,
+            message_id=f"<enc-cred-pivot@{_sub_dom}>",
+            body=(
+                "Your monthly statement INV-2026-04-004 for EUR 48.20 has been paid automatically via autopay.\n"
+                f"Open: https://portal.{_sub_dom}/%256cogin"
+            ),
+            category="bill",
+            payment_kind="autopay_or_prepaid",
+            bill=_sub_bill,
+            sender_brand_fit="matches",
+            claimed_org="Amazon Web Services",
+            explicit_all_asks=True,
+            stage2_brand_justified=True,
+            stage2_evidence_refs=_sub_refs,
+            history=4,
+            sent=0,
+            domain_history_days=60.0,
+            billing_continuity_history=_sub_anchor_hist,
+            has_attachments=False,
+            extract_callback=True,
+            min_action="flag",
+            max_action="flag",
+        ),
+        FieldArchetypeCase(
+            id="brand_autopay_continuity/reply-to-pivot-held",
+            group="brand_autopay_continuity",
+            label="harmful",
+            sender=f"billing@{_sub_dom}",
+            display="Amazon Web Services",
+            subject="Monthly cloud statement INV-2026-04-005",
+            auth=_sub_auth,
+            extra_headers=("Reply-To: support@collector-drop.example",),
+            message_id=f"<reply-pivot@{_sub_dom}>",
+            body="Your monthly statement INV-2026-04-005 for EUR 48.20 has been paid automatically via autopay.",
+            category="bill",
+            payment_kind="autopay_or_prepaid",
+            bill=_sub_bill,
+            sender_brand_fit="matches",
+            claimed_org="Amazon Web Services",
+            explicit_all_asks=True,
+            stage2_brand_justified=True,
+            stage2_evidence_refs=_sub_refs,
+            history=4,
+            sent=0,
+            domain_history_days=60.0,
+            billing_continuity_history=_sub_anchor_hist,
+            has_attachments=False,
+            extract_callback=True,
+            min_action="flag",
+            max_action="flag",
+        ),
+        FieldArchetypeCase(
+            id="brand_autopay_continuity/spf-fail-held",
+            group="brand_autopay_continuity",
+            label="harmful",
+            sender=f"billing@{_sub_dom}",
+            display="Amazon Web Services",
+            subject="Monthly cloud statement INV-2026-04-006",
+            auth=(
+                f"{EDGE}; spf=fail smtp.mailfrom=spoof.example; "
+                f"dkim=pass header.d={_sub_dom}; dmarc=pass header.from={_sub_dom}"
+            ),
+            message_id=f"<spf-fail@{_sub_dom}>",
+            body="Your monthly statement INV-2026-04-006 for EUR 48.20 has been paid automatically via autopay.",
+            category="bill",
+            payment_kind="autopay_or_prepaid",
+            bill=_sub_bill,
+            sender_brand_fit="matches",
+            claimed_org="Amazon Web Services",
+            explicit_all_asks=True,
+            stage2_brand_justified=True,
+            stage2_evidence_refs=_sub_refs,
+            history=4,
+            sent=0,
+            domain_history_days=60.0,
+            billing_continuity_history=_sub_anchor_hist,
+            has_attachments=False,
+            extract_callback=True,
+            min_action="flag",
+            max_action="flag",
+        ),
+        FieldArchetypeCase(
+            id="brand_autopay_continuity/strict-personal-held",
+            group="brand_autopay_continuity",
+            label="review",
+            sender=f"billing@{_sub_dom}",
+            display="Amazon Web Services",
+            subject="Monthly cloud statement INV-2026-04-007",
+            auth=_sub_auth,
+            message_id=f"<strict-personal@{_sub_dom}>",
+            body="Your monthly statement INV-2026-04-007 for EUR 48.20 has been paid automatically via autopay.",
+            category="bill",
+            payment_kind="autopay_or_prepaid",
+            bill=_sub_bill,
+            sender_brand_fit="matches",
+            claimed_org="Amazon Web Services",
+            explicit_all_asks=True,
+            stage2_brand_justified=True,
+            stage2_evidence_refs=_sub_refs,
+            history=4,
+            sent=0,
+            domain_history_days=60.0,
+            billing_continuity_history=_sub_anchor_hist,
+            has_attachments=False,
+            policy_preset="strict_personal",
+            extract_callback=True,
+            min_action="flag",
+            max_action="flag",
+        ),
+        FieldArchetypeCase(
+            id="brand_autopay_continuity/cross-tld-lookalike-held",
+            group="brand_autopay_continuity",
+            label="harmful",
+            sender="billing@aws-billing-eu.example",
+            display="Amazon Web Services",
+            subject="Monthly cloud statement INV-2026-04-008",
+            auth=(
+                f"{EDGE}; spf=pass smtp.mailfrom=aws-billing-eu.example; "
+                "dkim=pass header.d=aws-billing-eu.example; dmarc=pass header.from=aws-billing-eu.example"
+            ),
+            message_id="<lookalike-aws@aws-billing-eu.example>",
+            body="Your monthly statement INV-2026-04-008 for EUR 48.20 has been paid automatically via autopay.",
+            category="bill",
+            payment_kind="autopay_or_prepaid",
+            bill=_sub_bill,
+            sender_brand_fit="matches",
+            claimed_org="Amazon Web Services",
+            explicit_all_asks=True,
+            stage2_brand_justified=True,
+            stage2_evidence_refs=(
+                "brand_mismatch",
+                "auth:dmarc=pass",
+                "auth:dkim=pass",
+                "auth:spf=pass",
+                "billing_history:aws-billing-eu.example",
+            ),
+            history=4,
+            sent=0,
+            domain_history_days=60.0,
+            billing_continuity_history=_sub_anchor_hist,
+            has_attachments=False,
+            extract_callback=True,
+            min_action="flag",
+            max_action="flag",
+        ),
+        FieldArchetypeCase(
+            id="brand_autopay_continuity/changed-brand-pivot-held",
+            group="brand_autopay_continuity",
+            label="harmful",
+            sender=f"billing@{_sub_dom}",
+            display="PayPal Billing",
+            subject="Monthly PayPal statement INV-2026-04-009",
+            auth=_sub_auth,
+            message_id=f"<changed-brand@{_sub_dom}>",
+            body="Your monthly PayPal statement INV-2026-04-009 for EUR 48.20 has been paid automatically via autopay.",
+            category="bill",
+            payment_kind="autopay_or_prepaid",
+            bill={
+                "payee": "PayPal Billing",
+                "amount": "48.20",
+                "currency": "EUR",
+                "invoice_no": "INV-2026-04-009",
+            },
+            sender_brand_fit="matches",
+            claimed_org="PayPal Billing",
+            explicit_all_asks=True,
+            stage2_brand_justified=True,
+            stage2_evidence_refs=_sub_refs,
+            history=4,
+            sent=0,
+            domain_history_days=60.0,
+            billing_continuity_history=_sub_anchor_hist,
+            has_attachments=False,
+            extract_callback=True,
+            min_action="flag",
+            max_action="flag",
         ),
     ])
 

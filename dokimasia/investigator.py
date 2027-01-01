@@ -108,6 +108,55 @@ _NON_BILL_PAYMENT_VETO_CODES: frozenset[str] = frozenset({
     "community_tactic_match", "abused_saas_novelty",
 })
 
+AUTOPAY_BRAND_CONTINUITY_ENABLED = True
+
+_AUTOPAY_BRAND_VETO_CODES: frozenset[str] = (
+    (_NON_BILL_PAYMENT_VETO_CODES - frozenset({"brand_mismatch"}))
+    | frozenset({"brand_impersonation", "thread_ask_escalation", "cross_domain_reply_to"})
+)
+
+_AUTOPAY_ACTION_PATH_TOKENS: tuple[str, ...] = (
+    "/login", "/signin", "/sign-in", "/verify", "/confirm", "/reset",
+    "/password", "/oauth", "/sso", "/pay", "/payment", "/checkout",
+    "/dispute", "/refund", "/cancel", "/update-payment", "/update-card",
+)
+
+_AUTOPAY_ACTION_QUERY_TOKENS: frozenset[str] = frozenset({
+    "login", "log-in", "log_in", "signin", "sign-in", "sign_in", "auth",
+    "verify", "confirm", "reset", "password", "oauth", "sso",
+    "pay", "payment", "checkout", "dispute", "refund", "cancel",
+    "update_payment", "update-payment", "update_card", "update-card",
+    "inloggen", "wachtwoord", "betalen", "annuleren", "terugbetaling",
+    "anmelden", "passwort", "bezahlen", "stornieren",
+})
+
+_AUTOPAY_ACTION_ANCHOR_TOKENS: tuple[str, ...] = (
+    "log in", "login", "sign in", "signin", "verify account", "reset password",
+    "dispute", "cancel charge", "cancel subscription", "refund", "pay now",
+    "update payment", "update card", "inloggen", "wachtwoord", "nu betalen",
+    "annuleren", "terugbetaling", "anmelden", "passwort", "jetzt bezahlen",
+    "stornieren", "rückerstattung",
+)
+
+_HUMAN_ACCEPTED_REVIEW_CHOICES: frozenset[str] = frozenset({
+    "review_valid",
+    "review_valid_learn",
+    "review_valid_no_learn",
+    "review_valid_link_host",
+    "review_valid_sister_domain",
+})
+
+_ADVERSE_BILLING_REVIEW_CHOICES: tuple[str, ...] = (
+    "review_spam",
+    "review_phishing",
+    "review_suspicious",
+    "junk",
+    "hold",
+    "block",
+    "quarantine",
+    "spam",
+)
+
 VALID_TOOLS: frozenset[str] = frozenset({
     "get_thread_history",
     "get_sender_history",
@@ -505,6 +554,480 @@ def _non_bill_payment_links_clean(
         if hist_hosts is None or host not in hist_hosts:
             return False
     return True
+
+
+def _decode_url_component(raw: str) -> str:
+    """Two-pass percent decoding plus backslash normalization for fail-closed URL path/query checks."""
+    from urllib.parse import unquote
+
+    s = str(raw or "")
+    for _ in range(2):
+        nxt = unquote(s)
+        if nxt == s:
+            break
+        s = nxt
+    return s.replace("\\", "/").lower()
+
+
+def _has_excessive_percent_encoding(raw: str) -> bool:
+    """Return True when a URL component still mutates after two percent-decoding passes (triple+ encoding)."""
+    from urllib.parse import unquote
+
+    s = str(raw or "")
+    for _ in range(2):
+        nxt = unquote(s)
+        if nxt == s:
+            return False
+        s = nxt
+    return unquote(s) != s
+
+
+def _path_has_autopay_action(decoded_path: str) -> bool:
+    """Return True when a normalized URL path invokes login/auth/payment/reset/dispute actions."""
+    collapsed = re.sub(r"/+", "/", decoded_path or "").strip("/")
+    if not collapsed:
+        return False
+    segs = [s for s in collapsed.split("/") if s]
+    exact_action_segs = frozenset({
+        "login", "log-in", "log_in", "signin", "sign-in", "sign_in", "auth",
+        "verify", "confirm", "reset", "password", "oauth", "sso",
+        "pay", "payment", "checkout", "dispute", "refund", "cancel",
+        "update-payment", "update-card", "update_payment", "update_card",
+        "inloggen", "wachtwoord", "betalen", "annuleren", "terugbetaling",
+        "anmelden", "passwort", "bezahlen", "stornieren",
+    })
+    strong_subtokens = frozenset({
+        "login", "signin", "auth", "password", "reset", "dispute", "refund",
+        "checkout", "oauth", "sso", "inloggen", "wachtwoord", "betalen",
+        "annuleren", "terugbetaling", "anmelden", "passwort", "bezahlen",
+        "stornieren",
+    })
+    prefix_action = (
+        "pay-", "pay_", "payment-", "payment_", "verify-", "verify_",
+        "confirm-", "confirm_", "cancel-", "cancel_",
+    )
+    for seg in segs:
+        if seg in exact_action_segs or seg.startswith(prefix_action):
+            return True
+        if (
+            "update-payment" in seg or "update_payment" in seg
+            or "update-card" in seg or "update_card" in seg
+            or "sign-in" in seg or "log-in" in seg
+        ):
+            return True
+        parts = [p for p in re.split(r"[^a-z0-9]+", seg) if p]
+        if any(p in strong_subtokens for p in parts):
+            return True
+    return False
+
+
+def _autopay_brand_links_clean(
+    links: list[dict] | None,
+    *,
+    sender_domain: str,
+    sender_reg: str,
+    established_link_hosts: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None,
+    trusted_link_hosts: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
+    link_summary: dict | None = None,
+) -> bool:
+    """Fail-closed link cleanliness check for Option 3B passive autopay brand continuity.
+
+    - Permits zero links or fully inspected passive billing statement links whose host is
+      present in independently established billing destinations (`established_link_hosts` from
+      prior independently accepted passive bills for this sender+brand, or human-approved
+      `trusted_link_hosts`). Never treats same-sender, same-brand, or generic `link_history`
+      membership alone as sufficient.
+    - Unconditionally rejects on ANY host (including same-sender hosts): non-HTTP(S) schemes,
+      userinfo, IP literals, shorteners, user-hosted/abused SaaS/multi-tenant hosts, redirects
+      (path tokens, redirect query keys, embedded URLs), multi-pass percent-decoded credential/
+      payment/reset/dispute actions, active-action anchor text, and lead-link content splits.
+    """
+    from urllib.parse import parse_qsl
+    from . import escalation
+    from .brand_domains import BUILTIN_REGISTRY as _BUILTIN_BRANDS
+
+    if isinstance(link_summary, dict):
+        if int(link_summary.get("user_hosted_saas_links") or 0) > 0:
+            return False
+        split_info = link_summary.get("lead_link_content_split")
+        if isinstance(split_info, dict) and split_info.get("detected"):
+            return False
+
+    link_list = list(links or ())
+    if not link_list:
+        return True
+
+    from_dom = (sender_domain or sender_reg or "").strip().lower().rstrip(".")
+    from_reg_eff = (
+        sender_reg
+        or public_suffix.registrable_domain(from_dom, require_known_suffix=True)
+        or _normalize_domain(from_dom)
+    )
+    if not from_dom and not from_reg_eff:
+        return False
+
+    full_summary = features.summarize_link_roles(
+        link_list,
+        from_domain=from_dom or from_reg_eff,
+        max_links=len(link_list),
+    )
+    if int(full_summary.get("user_hosted_saas_links") or 0) > 0:
+        return False
+    full_split = full_summary.get("lead_link_content_split")
+    if isinstance(full_split, dict) and full_split.get("detected"):
+        return False
+
+    allowed_hosts = {
+        str(h).strip().lower().rstrip(".")
+        for h in (*(established_link_hosts or ()), *(trusted_link_hosts or ()))
+        if isinstance(h, str) and str(h).strip()
+    }
+    if not allowed_hosts:
+        return False
+
+    # Defense-in-depth reuse of external payment link detector (note: its early returns on
+    # own_td and known_hosts are backed up by the per-link checks below on every host).
+    if escalation._has_external_payment_link(
+        link_list,
+        from_dom or from_reg_eff,
+        allowed_hosts,
+        exact_history=True,
+    ):
+        return False
+
+    redir_path_toks = features._DSN_REDIRECT_PATH_TOKENS
+    redir_query_keys = features._DSN_REDIRECT_QUERY_KEYS
+
+    for item in link_list:
+        if not isinstance(item, dict):
+            return False
+        href = str(item.get("href") or "").strip()
+        if not href:
+            return False
+        parsed = features.safe_urlparse(href)
+        host = features.safe_url_hostname(href)
+        if parsed is None or not host:
+            return False
+        if (parsed.scheme or "").lower() not in ("http", "https"):
+            return False
+        if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+            return False
+        if features._is_ip_literal(host):
+            return False
+        host_reg = public_suffix.registrable_domain(host, require_known_suffix=True) or host
+        if (
+            host in features.SHORTENERS
+            or host_reg in features.SHORTENERS
+            or _BUILTIN_BRANDS.is_shortener_domain(host)
+        ):
+            return False
+        if features._is_user_hosted_or_saas(host):
+            return False
+        if host not in allowed_hosts:
+            return False
+
+        raw_path = (parsed.path or "").lower()
+        if (
+            _has_excessive_percent_encoding(parsed.path or "")
+            or _has_excessive_percent_encoding(parsed.query or "")
+            or _has_excessive_percent_encoding(parsed.fragment or "")
+        ):
+            return False
+        dec_path = _decode_url_component(parsed.path or "")
+        dec_frag = _decode_url_component(parsed.fragment or "")
+        raw_query = (parsed.query or "").lower()
+        dec_query = _decode_url_component(parsed.query or "")
+
+        # Reject redirect paths and embedded redirect URLs on ANY host.
+        for p_cand in (raw_path, dec_path):
+            p_norm = re.sub(r"/+", "/", p_cand)
+            if any(
+                p_norm == tok or p_norm.startswith(tok + "/") or (tok.endswith("/") and tok in p_norm) or (f"/{tok.lstrip('/')}/" in f"{p_norm}/")
+                for tok in redir_path_toks
+            ):
+                return False
+        if any(marker in q_cand for q_cand in (raw_query, dec_query, dec_frag) for marker in ("http://", "https://", "//")):
+            return False
+
+        # Reject credential, payment, reset, or dispute action paths on ANY host.
+        if _path_has_autopay_action(raw_path) or _path_has_autopay_action(dec_path) or _path_has_autopay_action(dec_frag):
+            return False
+
+        for qk, qv in parse_qsl(parsed.query or "", keep_blank_values=True):
+            qk_dec = _decode_url_component(qk).strip()
+            qv_dec = _decode_url_component(qv).strip()
+            if qk_dec in redir_query_keys:
+                return False
+            if any(marker in qv_dec for marker in ("http://", "https://", "//")):
+                return False
+            qk_parts = [p for p in re.split(r"[^a-z0-9_-]+", qk_dec) if p]
+            qv_parts = [p for p in re.split(r"[^a-z0-9_-]+", qv_dec) if p]
+            if any(tok in _AUTOPAY_ACTION_QUERY_TOKENS for tok in (*qk_parts, *qv_parts)):
+                return False
+
+        anchor_l = str(item.get("anchor") or item.get("text") or "").strip().lower()
+        if anchor_l and any(tok in anchor_l for tok in _AUTOPAY_ACTION_ANCHOR_TOKENS):
+            return False
+
+    return True
+
+
+def _autopay_brand_continuity_eligible(
+    *,
+    brand_mismatch_risk: bool,
+    sig: dict[str, Any],
+    sig_codes: set[str],
+    sig_facts: dict[str, Any],
+    auth: dict[str, Any],
+    p1_level: int,
+    phase1_verdict: str,
+    v_obj: Any,
+    asks: dict[str, Any],
+    pay: dict[str, Any],
+    bill_iban: str,
+    bill_warning: Any,
+    unreadable_payment_att: bool,
+    inv: dict[str, Any],
+    inv_verdict: str,
+    inv_conf: float,
+    inv_asks: dict[str, Any],
+    inv_asks_complete: bool,
+    evidence_refs: list[str],
+    ev: dict[str, Any],
+    sender_reg: str,
+    raw_sender_dom: str,
+    raw_reply_dom: str,
+    reply_reg: str,
+    is_freemail_or_shared: bool,
+    eff_rdap_young: bool,
+    eff_ct_young: bool,
+    dmarc_failed: bool,
+    dkim_failed_unaligned: bool,
+    has_reply_redirect: bool,
+    opaque_wrapper_present: bool,
+    ext_pay_link: bool,
+    pi_cls: dict[str, Any],
+    has_thread_pivot_signal: bool,
+    correspondence_grounded: bool,
+    c4_policy_preset: str,
+    rel_in: int,
+    rel_junk: int,
+    dom_rel: dict[str, Any],
+    dom_name: str,
+    dom_est_days: float | None,
+    single_cold: bool,
+    has_attachments: bool | None,
+    links: list[dict] | None,
+    link_summary: dict | None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Pure, testable Contract-4 eligibility gate for mature passive autopay brand continuity (Option 3B).
+
+    Returns ``(eligible, failed_reasons)``. Fails closed on any missing, incomplete,
+    legacy, contradictory, or uncorroborated evidence.
+    """
+    from .brand_domains import BUILTIN_REGISTRY as _BUILTIN_BRANDS
+
+    fails: list[str] = []
+    if not AUTOPAY_BRAND_CONTINUITY_ENABLED:
+        return False, ("disabled",)
+
+    # 1. Narrow scope
+    if not brand_mismatch_risk or "brand_mismatch" not in sig_codes:
+        fails.append("no_brand_mismatch_risk")
+    if p1_level > 1 or str(phase1_verdict or "").strip().lower() not in ("safe", "review"):
+        fails.append("phase1_level_or_verdict")
+    if getattr(v_obj, "category", "") != "bill":
+        fails.append("non_bill_category")
+    if str(getattr(v_obj, "payment_kind", "none") or "none").strip().lower() != "autopay_or_prepaid":
+        fails.append("not_autopay_or_prepaid")
+    if getattr(v_obj, "payment_fields_explicit", False) is not True or getattr(v_obj, "payment_fields_missing", False) is True:
+        fails.append("payment_fields_incomplete")
+    if not bills.has_invoice_data(getattr(v_obj, "bill", None)):
+        fails.append("no_structured_invoice_data")
+    if (
+        pay.get("accounts")
+        or pay.get("unknown_accounts")
+        or pay.get("changed")
+        or pay.get("uncertain")
+        or pay.get("revoked_match")
+        or pay.get("body_truncated")
+        or bill_iban
+        or bill_warning
+    ):
+        fails.append("payment_account_or_anomaly")
+    if inv_verdict != "safe" or inv_conf < 0.90:
+        fails.append("stage2_verdict_or_confidence")
+    if inv.get("pivot_detected_explicit") is not True or inv.get("pivot_detected") is not False:
+        fails.append("pivot_missing_or_detected")
+
+    # 2. Brand judgment (Stage 1 raw fit + single canonical brand + blinded Stage 2 confirmation)
+    if "ai_brand_domain_mismatch" in sig_codes:
+        fails.append("ai_brand_domain_mismatch")
+    raw_fit = str(getattr(v_obj, "sender_brand_fit", "unknown") or "unknown").strip().lower()
+    if raw_fit not in ("matches", "intermediary"):
+        fails.append("stage1_brand_fit_not_positive")
+    bm_brands = [
+        str(b).strip()
+        for b in (sig.get("brand_mismatch_brands") or ())
+        if isinstance(b, str) and str(b).strip()
+    ]
+    canonical_brand = bm_brands[0] if len(bm_brands) == 1 else ""
+    if not canonical_brand:
+        fails.append("canonical_brand_missing_or_ambiguous")
+    else:
+        claimed_org = str(getattr(v_obj, "claimed_org", "") or "").strip()
+        if claimed_org:
+            from . import signals as _signals_mod
+            org_brands = {b.casefold() for b in _signals_mod.claimed(claimed_org, _BUILTIN_BRANDS)}
+            if org_brands and org_brands != {canonical_brand.casefold()}:
+                fails.append("claimed_org_brand_contradiction")
+    if inv.get("brand_relationship_justified_explicit") is not True or inv.get("brand_relationship_justified") is not True:
+        fails.append("stage2_brand_relationship_unjustified")
+    if not [r for r in (inv.get("reasoning") or ()) if isinstance(r, str) and r.strip()]:
+        fails.append("stage2_reasoning_missing")
+    ev_ref_set = {str(r).strip() for r in (evidence_refs or ()) if isinstance(r, str) and str(r).strip()}
+    required_refs = {"brand_mismatch", "auth:dmarc=pass", "auth:dkim=pass", "auth:spf=pass"}
+    if sender_reg:
+        required_refs.add(f"billing_history:{sender_reg}")
+    if not required_refs.issubset(ev_ref_set):
+        fails.append("stage2_evidence_refs_incomplete")
+
+    # 3. Edge authentication & 7-key ask completeness
+    if auth.get("stamped") is not True:
+        fails.append("auth_not_stamped")
+    if auth.get("dmarc") != "pass" or dmarc_failed:
+        fails.append("dmarc_not_pass")
+    if auth.get("dkim") != "pass" or auth.get("dkim_aligned") is not True or dkim_failed_unaligned:
+        fails.append("dkim_not_aligned_pass")
+    # SPF failure/non-pass blocks 3B; passing unaligned SPF or unavailable SPF alignment is permitted
+    # when aligned DKIM pass is positively established above.
+    if auth.get("spf") != "pass":
+        fails.append("spf_not_pass")
+    if not sender_reg or is_freemail_or_shared or eff_rdap_young or eff_ct_young:
+        fails.append("sender_domain_ineligible")
+    if getattr(v_obj, "asks_for_complete", False) is not True:
+        fails.append("stage1_asks_incomplete")
+    elif any(asks.get(k) is not False for k in INVESTIGATOR_ASK_KEYS) or any(asks.values()):
+        fails.append("stage1_ask_present")
+    if not inv_asks_complete:
+        fails.append("stage2_asks_incomplete")
+    elif any(inv_asks.get(k) is not False for k in INVESTIGATOR_ASK_KEYS):
+        fails.append("stage2_ask_present")
+
+    # 4. Mailbox-scoped billing continuity & independent acceptance
+    if c4_policy_preset == "strict_personal":
+        fails.append("strict_personal_policy")
+    if not correspondence_grounded:
+        fails.append("not_correspondence_grounded")
+    if (
+        rel_junk != 0
+        or int(dom_rel.get("in_junk") or 0) != 0
+        or rel_in < 3
+        or dom_name != sender_reg
+        or int(dom_rel.get("in_n") or 0) < 3
+        or dom_est_days is None
+        or dom_est_days < ESTABLISHED_DOMAIN_MIN_DAYS
+        or single_cold
+        or has_thread_pivot_signal
+    ):
+        fails.append("maturity_or_pivot_failed")
+
+    baselines_ev = ev.get("baselines") if isinstance(ev.get("baselines"), dict) else {}
+    bc_hist = baselines_ev.get("billing_continuity_history") if isinstance(baselines_ev.get("billing_continuity_history"), dict) else None
+    brand_entry = None
+    if not isinstance(bc_hist, dict) or bc_hist.get("cutoff_verified") is not True:
+        fails.append("billing_continuity_cutoff_unverified")
+    else:
+        if int(bc_hist.get("adverse_count") or 0) != 0:
+            fails.append("billing_continuity_adverse_history")
+        by_brand = bc_hist.get("by_brand") if isinstance(bc_hist.get("by_brand"), dict) else {}
+        if canonical_brand:
+            brand_entry = by_brand.get(canonical_brand.casefold())
+        if not isinstance(brand_entry, dict) or int(brand_entry.get("anchor_count") or 0) < 1:
+            fails.append("no_independent_billing_anchor")
+        else:
+            est_replies = {
+                str(d or "").strip().lower().rstrip(".")
+                for d in (brand_entry.get("established_reply_to_domains") or ())
+            }
+            cur_reply = (raw_reply_dom or "").strip().lower().rstrip(".")
+            if cur_reply and cur_reply not in est_replies:
+                fails.append("reply_route_not_established")
+
+    # 5. Unsuppressed callback/refund lures & positive attachment/body coverage
+    cb_obs = sig.get("callback_signals_observed")
+    if not isinstance(cb_obs, dict):
+        fails.append("callback_signals_missing")
+    else:
+        cb_phone = int(cb_obs.get("phone_count") or 0)
+        cb_cues = cb_obs.get("cue_hits") or ()
+        cb_verb = bool(cb_obs.get("has_call_verb"))
+        if (
+            cb_obs.get("matched")
+            or cb_obs.get("lure_detected")
+            or (cb_phone >= 1 and (bool(cb_cues) or cb_verb))
+        ):
+            fails.append("callback_lure_detected")
+
+    if (
+        sig.get("body_truncated_phase1")
+        or sig.get("ocr_timed_out")
+        or sig.get("attachment_budget_exceeded")
+        or sig.get("attachment_active_content")
+        or sig.get("pdf_text_unshared")
+        or unreadable_payment_att
+    ):
+        fails.append("inspection_or_attachment_incomplete")
+
+    if has_attachments is None:
+        fails.append("attachment_presence_unknown")
+    elif has_attachments is True:
+        att_cov = pay.get("attachment_coverage")
+        if not isinstance(att_cov, (list, tuple)) or len(att_cov) < 1:
+            fails.append("attachment_coverage_missing")
+        else:
+            for entry in att_cov:
+                if not isinstance(entry, dict):
+                    fails.append("attachment_coverage_invalid")
+                    break
+                st = str(entry.get("status") or "").strip()
+                bucket = str(entry.get("mime_bucket") or "").strip()
+                if st == "ok" or (st == "unsupported" and bucket == "signature"):
+                    continue
+                fails.append("attachment_coverage_not_ok")
+                break
+
+    # 6. Links & competing risks
+    if (
+        has_reply_redirect
+        or opaque_wrapper_present
+        or ext_pay_link
+        or bool(sig_codes & _AUTOPAY_BRAND_VETO_CODES)
+        or pi_cls["has_any_hit"]
+        or sig.get("rspamd_caught")
+        or sig.get("ocr_link_hosts")
+        or sig.get("qr_hosts_external")
+        or sig.get("attachment_link_hosts_external")
+        or sig.get("link_occurrences_incomplete")
+    ):
+        fails.append("competing_risk_present")
+
+    est_link_hosts = (
+        brand_entry.get("established_link_hosts")
+        if isinstance(brand_entry, dict) else ()
+    )
+    trusted_hosts = baselines_ev.get("trusted_link_hosts") if isinstance(baselines_ev.get("trusted_link_hosts"), (list, tuple, set, frozenset)) else ()
+    if not _autopay_brand_links_clean(
+        links,
+        sender_domain=str(sig_facts.get("from_domain") or raw_sender_dom or sender_reg),
+        sender_reg=sender_reg,
+        established_link_hosts=est_link_hosts,
+        trusted_link_hosts=trusted_hosts,
+        link_summary=link_summary,
+    ):
+        fails.append("links_not_clean_or_unestablished")
+
+    return (len(fails) == 0), tuple(fails)
 
 
 def evaluate_doubt_gate(
@@ -1859,6 +2382,247 @@ class ToolBelt:
             except Exception:
                 _safe_rollback(getattr(self.store, "db", None))
 
+        # 5b. Non-evicting, mailbox-scoped passive billing continuity anchors (Option 3B).
+        # Queries pre-cutoff classified `category='bill'` rows carrying `billing_continuity`
+        # metadata WITHOUT a rolling row/time window so an original human confirmation remains
+        # valid across months of subsequent 3B clearances, while prior 3B clearances themselves
+        # never create new anchors or widen established reply routes / link destinations.
+        if from_addr:
+            if not cutoff_verified:
+                out["billing_continuity_history"] = {
+                    "cutoff_verified": False,
+                    "adverse_count": 0,
+                    "by_brand": {},
+                }
+            else:
+                try:
+                    with self.store.db.cursor() as cur:
+                        cur.execute(
+                            """SELECT to_regclass('dokimasia.mail') IS NOT NULL,
+                                      to_regclass('dokimasia.decision') IS NOT NULL,
+                                      to_regclass('dokimasia.investigator_job') IS NOT NULL,
+                                      to_regclass('dokimasia.investigator_trace') IS NOT NULL"""
+                        )
+                        tbl_flags = _row_values(cur.fetchone() or (False, False, False, False))
+                        has_mail_tbl, has_dec_tbl, has_job_tbl, has_trace_tbl = (bool(x) for x in tbl_flags[:4])
+                        if has_mail_tbl:
+                            bc_adverse = 0
+                            cur.execute(
+                                """SELECT COUNT(*)
+                                   FROM dokimasia.mail
+                                   WHERE mailbox = %s
+                                     AND lower(coalesce(from_addr, '')) = %s
+                                     AND first_seen < %s
+                                     AND lower(coalesce(verdict, '')) IN ('suspicious', 'phishing')
+                                     AND (%s < 0 OR (%s > 0 AND (uidvalidity <> %s OR uid <> %s)) OR (%s < 0 AND uid <> %s))
+                                     AND (%s = '' OR lower(coalesce(message_id, '')) <> %s)""",
+                                (
+                                    self.mailbox, from_addr, cutoff_ts,
+                                    exclude_uid_int, exclude_uv_int, exclude_uv_int, exclude_uid_int,
+                                    exclude_uv_int, exclude_uid_int,
+                                    exclude_mid, exclude_mid,
+                                ),
+                            )
+                            bc_adverse += int((_row_values(cur.fetchone() or (0,))[0]) or 0)
+                            if has_dec_tbl:
+                                cur.execute(
+                                    """SELECT COUNT(*)
+                                       FROM dokimasia.decision d
+                                       JOIN dokimasia.mail m
+                                         ON m.mailbox = d.mailbox
+                                        AND d.kind = 'mail'
+                                        AND d.source_id = (m.uidvalidity::text || ':' || m.uid::text)
+                                       WHERE d.mailbox = %s
+                                         AND lower(coalesce(m.from_addr, '')) = %s
+                                         AND d.status = 'answered'
+                                         AND lower(coalesce(d.choice, '')) = ANY(%s)
+                                         AND d.answered_at < to_timestamp(%s)
+                                         AND m.first_seen < %s""",
+                                    (self.mailbox, from_addr, list(_ADVERSE_BILLING_REVIEW_CHOICES), cutoff_ts, cutoff_ts),
+                                )
+                                bc_adverse += int((_row_values(cur.fetchone() or (0,))[0]) or 0)
+                            if has_job_tbl and has_trace_tbl:
+                                cur.execute(
+                                    """SELECT COUNT(*)
+                                       FROM dokimasia.investigator_trace t
+                                       JOIN dokimasia.investigator_job j
+                                         ON j.job_id = t.job_id AND j.mailbox = t.mailbox
+                                       JOIN dokimasia.mail m
+                                         ON m.mailbox = j.mailbox AND m.uidvalidity = j.uidvalidity AND m.uid = j.uid
+                                       WHERE t.mailbox = %s
+                                         AND lower(coalesce(m.from_addr, '')) = %s
+                                         AND t.contract_outcome = 'upgrade'
+                                         AND t.created_at < to_timestamp(%s)
+                                         AND m.first_seen < %s""",
+                                    (self.mailbox, from_addr, cutoff_ts, cutoff_ts),
+                                )
+                                bc_adverse += int((_row_values(cur.fetchone() or (0,))[0]) or 0)
+
+                            dec_expr = (
+                                """(SELECT d.choice FROM dokimasia.decision d
+                                    WHERE d.mailbox = m.mailbox
+                                      AND d.kind = 'mail'
+                                      AND d.source_id = (m.uidvalidity::text || ':' || m.uid::text)
+                                      AND d.status = 'answered'
+                                      AND d.answered_at < to_timestamp(%s)
+                                    ORDER BY d.answered_at DESC, d.id DESC
+                                    LIMIT 1)"""
+                                if has_dec_tbl else "NULL::text"
+                            )
+                            cleared_3b_expr = (
+                                """EXISTS (
+                                    SELECT 1
+                                    FROM dokimasia.investigator_job j
+                                    JOIN dokimasia.investigator_trace t
+                                      ON t.job_id = j.job_id AND t.mailbox = j.mailbox
+                                    WHERE j.mailbox = m.mailbox
+                                      AND j.uidvalidity = m.uidvalidity
+                                      AND j.uid = m.uid
+                                      AND t.evidence_refs @> ARRAY['contract:autopay_brand_continuity_clear']::text[]
+                                )"""
+                                if (has_job_tbl and has_trace_tbl) else "FALSE"
+                            )
+                            upgraded_expr = (
+                                """EXISTS (
+                                    SELECT 1
+                                    FROM dokimasia.investigator_job j
+                                    JOIN dokimasia.investigator_trace t
+                                      ON t.job_id = j.job_id AND t.mailbox = j.mailbox
+                                    WHERE j.mailbox = m.mailbox
+                                      AND j.uidvalidity = m.uidvalidity
+                                      AND j.uid = m.uid
+                                      AND t.contract_outcome = 'upgrade'
+                                )"""
+                                if (has_job_tbl and has_trace_tbl) else "FALSE"
+                            )
+                            sql_params: list[Any] = []
+                            if has_dec_tbl:
+                                sql_params.append(cutoff_ts)
+                            sql_params.extend([
+                                self.mailbox, from_addr, cutoff_ts,
+                                exclude_uid_int, exclude_uv_int, exclude_uv_int, exclude_uid_int,
+                                exclude_uv_int, exclude_uid_int,
+                                exclude_mid, exclude_mid,
+                            ])
+                            cur.execute(
+                                f"""SELECT m.first_seen, m.verdict, m.decision_evidence,
+                                           {dec_expr} AS dec_choice,
+                                           {cleared_3b_expr} AS cleared_by_3b,
+                                           {upgraded_expr} AS inv_upgraded
+                                    FROM dokimasia.mail m
+                                    WHERE m.mailbox = %s
+                                      AND lower(coalesce(m.from_addr, '')) = %s
+                                      AND m.category = 'bill'
+                                      AND m.status = 'classified'
+                                      AND m.first_seen < %s
+                                      AND (%s < 0 OR (%s > 0 AND (m.uidvalidity <> %s OR m.uid <> %s)) OR (%s < 0 AND m.uid <> %s))
+                                      AND (%s = '' OR lower(coalesce(m.message_id, '')) <> %s)
+                                      AND CASE WHEN pg_input_is_valid(m.decision_evidence, 'jsonb')
+                                               THEN (m.decision_evidence::jsonb -> 'billing_continuity' ->> 'v')
+                                          END = '1'
+                                    ORDER BY m.first_seen ASC""",
+                                tuple(sql_params),
+                            )
+                            by_brand: dict[str, dict[str, Any]] = {}
+                            for row in cur.fetchall() or ():
+                                r_ts, r_verdict, r_ev_raw, r_choice, r_3b, r_upg = _row_values(row)[:6]
+                                if r_3b or r_upg:
+                                    continue
+                                if str(r_choice or "").strip().lower() in _ADVERSE_BILLING_REVIEW_CHOICES:
+                                    continue
+                                try:
+                                    r_ev = json.loads(r_ev_raw) if isinstance(r_ev_raw, str) else r_ev_raw
+                                except (TypeError, ValueError):
+                                    continue
+                                if not isinstance(r_ev, dict):
+                                    continue
+                                r_inv = r_ev.get("investigator")
+                                if isinstance(r_inv, dict):
+                                    r_inv_refs = r_inv.get("evidence_refs") or ()
+                                    if (
+                                        "contract:autopay_brand_continuity_clear" in r_inv_refs
+                                        or str(r_inv.get("outcome") or "").strip().lower() == "upgrade"
+                                    ):
+                                        continue
+                                bc = r_ev.get("billing_continuity")
+                                if not isinstance(bc, dict) or bc.get("v") != 1:
+                                    continue
+                                if (
+                                    str(bc.get("payment_kind") or "").strip().lower() != "autopay_or_prepaid"
+                                    or bc.get("has_invoice_data") is not True
+                                    or bc.get("has_iban") is not False
+                                    or bc.get("asks_any") is not False
+                                    or bc.get("dmarc_pass") is not True
+                                    or bc.get("dkim_aligned") is not True
+                                    or bc.get("spf_pass") is not True
+                                ):
+                                    continue
+                                c_brands = [
+                                    str(b).strip()
+                                    for b in (bc.get("claimed_brands") or ())
+                                    if isinstance(b, str) and str(b).strip()
+                                ]
+                                if len(c_brands) != 1:
+                                    continue
+                                choice_l = str(r_choice or "").strip().lower()
+                                is_human_acc = choice_l in _HUMAN_ACCEPTED_REVIEW_CHOICES
+                                is_clean_bill = bool(
+                                    str(r_verdict or "").strip().lower() == "safe"
+                                    and r_ev.get("effective_level") == 0
+                                    and r_ev.get("hard") is False
+                                )
+                                if not (is_human_acc or is_clean_bill):
+                                    continue
+                                b_name = c_brands[0]
+                                b_key = b_name.casefold()
+                                bucket = by_brand.setdefault(b_key, {
+                                    "brand": b_name,
+                                    "anchor_count": 0,
+                                    "human_accepted_count": 0,
+                                    "clean_bill_count": 0,
+                                    "established_reply_to_domains": set(),
+                                    "established_link_hosts": set(),
+                                    "earliest_anchor_ts": None,
+                                    "latest_anchor_ts": None,
+                                })
+                                bucket["anchor_count"] += 1
+                                if is_human_acc:
+                                    bucket["human_accepted_count"] += 1
+                                else:
+                                    bucket["clean_bill_count"] += 1
+                                rt_d = str(bc.get("reply_to_domain") or "").strip().lower().rstrip(".")
+                                bucket["established_reply_to_domains"].add(rt_d)
+                                for lh in (bc.get("link_hosts") or ()):
+                                    lh_c = str(lh or "").strip().lower().rstrip(".")
+                                    if lh_c:
+                                        bucket["established_link_hosts"].add(lh_c)
+                                if r_ts is not None:
+                                    ts_f = round(float(r_ts), 1)
+                                    if bucket["earliest_anchor_ts"] is None or ts_f < bucket["earliest_anchor_ts"]:
+                                        bucket["earliest_anchor_ts"] = ts_f
+                                    if bucket["latest_anchor_ts"] is None or ts_f > bucket["latest_anchor_ts"]:
+                                        bucket["latest_anchor_ts"] = ts_f
+
+                            serial_by_brand: dict[str, dict[str, Any]] = {}
+                            for b_key, b_val in by_brand.items():
+                                serial_by_brand[b_key] = {
+                                    "brand": b_val["brand"],
+                                    "anchor_count": b_val["anchor_count"],
+                                    "human_accepted_count": b_val["human_accepted_count"],
+                                    "clean_bill_count": b_val["clean_bill_count"],
+                                    "established_reply_to_domains": sorted(b_val["established_reply_to_domains"]),
+                                    "established_link_hosts": sorted(b_val["established_link_hosts"]),
+                                    "earliest_anchor_ts": b_val["earliest_anchor_ts"],
+                                    "latest_anchor_ts": b_val["latest_anchor_ts"],
+                                }
+                            out["billing_continuity_history"] = {
+                                "cutoff_verified": True,
+                                "adverse_count": bc_adverse,
+                                "by_brand": serial_by_brand,
+                            }
+                except Exception:
+                    _safe_rollback(getattr(self.store, "db", None))
+
         # 6. Pre-delivery prior bills (`dokimasia.ledger_bills`, excluding current bill & future rows)
         if from_addr and cutoff_verified:
             try:
@@ -2772,6 +3536,18 @@ class ToolBelt:
                 and int(pms.get("adverse_count") or 0) == 0
             ):
                 return True
+        bch = baselines.get("billing_continuity_history")
+        if (
+            isinstance(bch, dict)
+            and bch.get("cutoff_verified") is True
+            and int(bch.get("adverse_count") or 0) == 0
+            and isinstance(bch.get("by_brand"), dict)
+            and any(
+                isinstance(ent, dict) and int(ent.get("anchor_count") or 0) >= 1
+                for ent in bch["by_brand"].values()
+            )
+        ):
+            return True
         anchors = baselines.get("payment_anchors")
         if isinstance(anchors, (list, tuple)) and any(
             isinstance(a, dict) and str(a.get("trust_state") or "").strip().lower() == "verified"
@@ -4695,6 +5471,54 @@ def verify_evidence_contract(
         else:
             trace.check("stage2_payment_reassessment", "triggered", "stage2_payment_retained")
 
+    autopay_brand_continuity_clearable, _autopay_bc_fails = _autopay_brand_continuity_eligible(
+        brand_mismatch_risk=brand_mismatch_risk,
+        sig=sig,
+        sig_codes=sig_codes,
+        sig_facts=sig_facts,
+        auth=auth,
+        p1_level=p1_level,
+        phase1_verdict=phase1_verdict,
+        v_obj=v_obj,
+        asks=asks,
+        pay=pay,
+        bill_iban=bill_iban,
+        bill_warning=bill_warning,
+        unreadable_payment_att=unreadable_payment_att,
+        inv=inv,
+        inv_verdict=inv_verdict,
+        inv_conf=inv_conf,
+        inv_asks=inv_asks,
+        inv_asks_complete=inv_asks_complete,
+        evidence_refs=evidence_refs,
+        ev=ev,
+        sender_reg=sender_reg,
+        raw_sender_dom=raw_sender_dom,
+        raw_reply_dom=raw_reply_dom,
+        reply_reg=reply_reg,
+        is_freemail_or_shared=is_freemail_or_shared,
+        eff_rdap_young=eff_rdap_young,
+        eff_ct_young=eff_ct_young,
+        dmarc_failed=dmarc_failed,
+        dkim_failed_unaligned=dkim_failed_unaligned,
+        has_reply_redirect=has_reply_redirect,
+        opaque_wrapper_present=opaque_wrapper_present,
+        ext_pay_link=ext_pay_link,
+        pi_cls=pi_cls,
+        has_thread_pivot_signal=has_thread_pivot_signal,
+        correspondence_grounded=correspondence_grounded,
+        c4_policy_preset=c4_policy_preset,
+        rel_in=_rel_in_pi,
+        rel_junk=_rel_junk_pi,
+        dom_rel=dom_rel,
+        dom_name=dom_name,
+        dom_est_days=dom_est_days,
+        single_cold=_single_cold_pi,
+        has_attachments=has_attachments,
+        links=links,
+        link_summary=eff_ls_c4,
+    )
+
     def _compound_seatbelt_vetoes():
         for code in decision.blocked_reasons:
             if code == "public_intel_match" and soft_pi_c4_clearable:
@@ -4720,7 +5544,10 @@ def verify_evidence_contract(
             yield "off_channel_sensitive_ask"
         if review_trace.guard("unverified_auth_payment", unauth_payment):
             yield "unverified_auth_payment"
-        if review_trace.guard("brand_mismatch_risk", brand_mismatch_risk):
+        if review_trace.guard(
+            "brand_mismatch_risk",
+            brand_mismatch_risk and not autopay_brand_continuity_clearable,
+        ):
             yield "brand_mismatch_risk"
         if ext_pay_link:
             yield "external_payment_link"
@@ -4745,6 +5572,8 @@ def verify_evidence_contract(
             c4_refs.append("contract:user_initiated_callback_clear")
         if stage1_ai_only_payment_cleared:
             c4_refs.append("contract:stage2_payment_reassessed")
+        if autopay_brand_continuity_clearable:
+            c4_refs.append("contract:autopay_brand_continuity_clear")
         res = decision_result(
             "soft_clear",
             0,
@@ -4919,8 +5748,9 @@ def build_investigator_system_prompt(
         + "- `phishing`: demonstrates deception, extortion, impersonation for gain, fraudulent promotions/giveaways/gift boxes/vouchers/deliveries, or theft of money, credentials, or sensitive data — a visible login form or IBAN is NOT required (DSN quarantine reassessment requires `confidence >= 0.85`). Evaluate any untrusted PDF/OCR attachment text or encapsulated bounce payload fully when judging fraud or extortion.\n"
         + "Judge actual risk independently based on the evidence: return `verdict: \"safe\"` whenever the evidence shows the message is genuinely benign; deterministic downstream Python contracts enforce all mandatory safety invariants.\n"
         + "Before returning `verdict: \"safe\"`, run at least one read-only grounding tool (such as get_sender_history, get_thread_history, get_baselines_and_payments, get_org_peer_history, or get_passive_domain_intel) that returns real observed evidence (empty history alone adds no positive proof).\n"
-        + "For `evidence_refs`, cite ONLY verifiable tokens tied to this investigation: observed `deterministic_signal_codes`, `auth:<key>=<value>` (e.g. `auth:dmarc=pass`), `ct:<domain>`, or `rdap:<domain>`.\n"
+        + "For `evidence_refs`, cite ONLY verifiable tokens tied to this investigation: observed `deterministic_signal_codes`, `auth:<key>=<value>` (e.g. `auth:dmarc=pass`), `ct:<domain>`, `rdap:<domain>`, or `billing_history:<sender_registrable_domain>` (only when `get_baselines_and_payments` returns verified prior accepted billing history).\n"
         + f"For a first-time IBAN (when `payment.changed` is false and `payment.accounts_n == 1` with no existing anchor), set `iban_context_logical: true` ONLY when the IBAN logically fits an authentic ongoing conversation or legitimate business billing context after verifying sender/thread/domain history{iban_404_note}; set `iban_context_logical: false` whenever the IBAN is unexpected, cold/illogical for the conversation, contradicted on the sender's website, or changed.\n"
+        + "When `brand_mismatch` appears in `deterministic_signal_codes`, inspect `get_baselines_and_payments` (`billing_continuity_history`) and sender/domain history to evaluate independently whether the sender domain's billing relationship to the display-name brand (e.g., corporate subsidiary or authorized reseller/intermediary) is genuinely corroborated with consistent reply route and destinations; set `brand_relationship_justified: true` ONLY when corroborated and cite `brand_mismatch`, `auth:dmarc=pass`, `auth:dkim=pass`, `auth:spf=pass`, and `billing_history:<sender_registrable_domain>` in `evidence_refs`; otherwise set `brand_relationship_justified: false`.\n"
         + "For `asks_for`, always emit all 7 boolean keys explicitly: set `\"payment\": true` ONLY when the message requests a concrete manual payment action (manually transferring funds to an IBAN/account, clicking a payment link/Tikkie/iDEAL checkout, or fulfilling an open manual payment instruction).\n"
         + "Set `\"payment\": false` for passive financial notices with no requested manual payment action — including automatic direct debit (autopay / automatische incasso), already paid / prepaid invoices, administrative statements, cost summaries, and voluntary promotional/fundraising/donation CTAs in marketing newsletters (use `\"paid_service\": true` for commercial paid-service offers).\n"
         + "\nRespond with EXACTLY ONE raw JSON object per turn (no markdown code fences, no surrounding prose, never two JSON objects in one turn; escape all internal double quotes (\\\") inside string values or use single quotes inside prose) using one of these two schemas:\n"
@@ -4929,7 +5759,7 @@ def build_investigator_system_prompt(
         "Final verdict (state reasoning, evidence references, independent request flags, and context checks BEFORE verdict and confidence):\n"
         "{\"action\": \"final\", \"reasoning\": [\"point 1\"], \"evidence_refs\": [\"auth:dmarc=pass\"], "
         "\"asks_for\": {\"credentials\": false, \"payment\": false, \"personal_data\": false, \"attachment_open\": false, \"paid_service\": false, \"third_party_referral\": false, \"off_channel\": false}, "
-        "\"pivot_detected\": false, \"solicitation_verified\": false, \"iban_context_logical\": false, "
+        "\"pivot_detected\": false, \"solicitation_verified\": false, \"iban_context_logical\": false, \"brand_relationship_justified\": false, "
         "\"summary\": \"concise conclusion\", \"verdict\": \"safe|review|suspicious|phishing\", \"confidence\": 0.0}\n"
         + _investigator_language_instruction(lang)
     )
@@ -5419,7 +6249,10 @@ def _parse_step_json(text: str) -> dict[str, Any]:
     reasoning = classify.response_strings(obj.get("reasoning"), 5, 200)
     evidence_refs = classify.response_strings(obj.get("evidence_refs"), 10, 160)
     summary = classify.response_text(obj.get("summary"), 400)
-    if any(type(obj.get(k, False)) is not bool for k in ("pivot_detected", "solicitation_verified", "iban_context_logical")):
+    if any(
+        type(obj.get(k, False)) is not bool
+        for k in ("pivot_detected", "solicitation_verified", "iban_context_logical", "brand_relationship_justified")
+    ):
         raise classify.InvalidModelResponse("invalid investigation flags")
     parsed_asks: dict[str, bool] = {}
     if "asks_for" in obj and obj["asks_for"] is not None:
@@ -5436,8 +6269,11 @@ def _parse_step_json(text: str) -> dict[str, Any]:
         "verdict": verdict,
         "confidence": conf,
         "pivot_detected": bool(obj.get("pivot_detected", False)),
+        "pivot_detected_explicit": type(obj.get("pivot_detected")) is bool,
         "solicitation_verified": bool(obj.get("solicitation_verified", False)),
         "iban_context_logical": bool(obj.get("iban_context_logical", False)),
+        "brand_relationship_justified": bool(obj.get("brand_relationship_justified", False)),
+        "brand_relationship_justified_explicit": type(obj.get("brand_relationship_justified")) is bool,
         "asks_for": parsed_asks,
         "asks_for_complete": asks_for_complete,
         "summary": summary,
@@ -5451,8 +6287,11 @@ def _fail_closed_result(reason: str) -> dict[str, Any]:
         "verdict": "error",
         "confidence": 0.0,
         "pivot_detected": False,
+        "pivot_detected_explicit": False,
         "solicitation_verified": False,
         "iban_context_logical": False,
+        "brand_relationship_justified": False,
+        "brand_relationship_justified_explicit": False,
         "asks_for": {},
         "asks_for_complete": False,
         "summary": f"Investigation failed closed ({reason}).",
@@ -6165,6 +7004,38 @@ def run_investigation(
             known_refs.add(f"rdap:{_p_dom}")
         if _c_status not in ("", "unavailable", "skipped") or _p_ct.get("ct_age_days") is not None or _p_c:
             known_refs.add(f"ct:{_p_dom}")
+    _bc_baselines = belt.evidence.get("baselines")
+    _bc_hist = _bc_baselines.get("billing_continuity_history") if isinstance(_bc_baselines, dict) else None
+    if (
+        isinstance(_bc_hist, dict)
+        and _bc_hist.get("cutoff_verified") is True
+        and int(_bc_hist.get("adverse_count") or 0) == 0
+    ):
+        _bc_by_brand = _bc_hist.get("by_brand") if isinstance(_bc_hist.get("by_brand"), dict) else {}
+        if any(
+            isinstance(_b_ent, dict) and int(_b_ent.get("anchor_count") or 0) >= 1
+            for _b_ent in _bc_by_brand.values()
+        ):
+            _sig_facts_k = (signals or {}).get("facts") if isinstance(signals, dict) else {}
+            _raw_bc_dom = str(
+                (facts or {}).get("from_domain")
+                or (_sig_facts_k.get("from_domain") if isinstance(_sig_facts_k, dict) else "")
+                or ""
+            ).strip().lower().rstrip(".")
+            if not _raw_bc_dom:
+                _raw_bc_addr = str(
+                    (facts or {}).get("from_addr")
+                    or (_sig_facts_k.get("from_addr") if isinstance(_sig_facts_k, dict) else "")
+                    or ""
+                ).strip().lower()
+                if "@" in _raw_bc_addr:
+                    _raw_bc_dom = _raw_bc_addr.rsplit("@", 1)[-1].strip().rstrip(">").rstrip(".")
+            _bc_reg = (
+                public_suffix.registrable_domain(_raw_bc_dom, require_known_suffix=True)
+                or _normalize_domain(_raw_bc_dom)
+            ) if _raw_bc_dom else ""
+            if _bc_reg:
+                known_refs.add(f"billing_history:{_bc_reg}")
     final_result["evidence_refs"] = [ref for ref in final_result.get("evidence_refs", ()) if ref in known_refs]
     phase1_level = int(getattr(decision, "level", 0) or 0)
     phase1_verdict = str(getattr(verdict_obj, "verdict", "safe") or "safe").strip().lower()

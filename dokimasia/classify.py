@@ -494,6 +494,8 @@ class Verdict:
     payment_kind: str = "none"
     provider_fields_complete: bool = False
     payment_fields_missing: bool = False
+    asks_for_complete: bool = False
+    payment_fields_explicit: bool = False
 
 
 def _rspamd_enabled(use_rspamd: bool | None) -> bool:
@@ -1316,9 +1318,16 @@ def parse_response(text: str, *, strict: bool = False) -> Verdict:
     if not isinstance(asks, dict):
         raise InvalidModelResponse("invalid request flags")
     from .signals import SHAPE_REQUESTS
+    _all_ask_keys = (
+        "credentials", "payment", "personal_data", "attachment_open",
+        "paid_service", "third_party_referral", "off_channel",
+    )
     v.shape_requests_complete = all(type(asks.get(k)) is bool for k in SHAPE_REQUESTS)
-    for k in ("credentials", "payment", "personal_data", "attachment_open", "paid_service",
-              "third_party_referral", "off_channel"):
+    v.asks_for_complete = (
+        set(asks.keys()) == set(_all_ask_keys)
+        and all(type(asks.get(k)) is bool for k in _all_ask_keys)
+    )
+    for k in _all_ask_keys:
         flag = asks.get(k, False)
         if flag is None:
             flag = False
@@ -1337,6 +1346,7 @@ def parse_response(text: str, *, strict: bool = False) -> Verdict:
         and "payment" in asks
         and type(asks.get("payment")) is bool
     )
+    v.payment_fields_explicit = True
     bill = obj.get("bill", {})
     if bill is not None:
         if not isinstance(bill, dict):

@@ -999,6 +999,22 @@ def _aligned_dkim_clause(from_addr: str, clause: ArClause) -> bool:
     return _same_aligned_domain(from_domain, dom)
 
 
+def _aligned_spf_clause(from_addr: str, clause: ArClause) -> bool:
+    """Return True when an SPF-pass clause explicitly aligns smtp.mailfrom with From's registrable domain."""
+    from_domain = (from_addr or "").rpartition("@")[2].strip().rstrip(".").lower()
+    if not from_domain or clause.truncated:
+        return False
+    mf_vals = clause.values("smtp.mailfrom")
+    if len(mf_vals) != 1:
+        return False
+    dom = _extract_ar_domain(mf_vals[0], allow_address=True, allow_empty_local=False)
+    if not dom:
+        return False
+    if is_apple_private_relay(from_domain):
+        return dom in (APPLE_PRIVATE_RELAY_DOMAIN, "appleid.com")
+    return _same_aligned_domain(from_domain, dom)
+
+
 _DKIM_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
 
 
@@ -1032,6 +1048,7 @@ class AuthResults:
     dkim_aligned: bool = False
     dkim_fails: tuple[str, ...] = ()
     dmarc_reason: str = "absent"
+    spf_aligned: bool = False
 
 
 def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_from=False) -> AuthResults:
@@ -1045,6 +1062,7 @@ def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_
     results = {}
     repeated = set()
     dkim_passes: list[ArClause] = []
+    spf_passes: list[ArClause] = []
     dkim_fails: list[str] = []
     submissions: list[ArClause] = []
     dmarc_seen = False
@@ -1061,6 +1079,8 @@ def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_
         if method in results:
             repeated.add(method)
         results.setdefault(method, value if re.fullmatch(r"[a-z0-9_]+", value) else "other")
+        if method == "spf" and value == "pass" and not clause.truncated:
+            spf_passes.append(clause)
         if method == "dkim" and value == "pass" and not clause.truncated:
             dkim_passes.append(clause)
         elif method == "dkim" and value == "fail":
@@ -1129,11 +1149,20 @@ def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_
         and dkim_align_addr
         and any(_aligned_dkim_clause(dkim_align_addr, clause) for clause in dkim_passes)
     )
+    spf_aligned = bool(
+        stamp == "matched"
+        and not duplicate
+        and "spf" not in repeated
+        and results.get("spf") == "pass"
+        and dkim_align_addr
+        and len(spf_passes) == 1
+        and _aligned_spf_clause(dkim_align_addr, spf_passes[0])
+    )
     trusted_fails = tuple(dkim_fails) if (stamp == "matched" and not duplicate) else ()
     return AuthResults(stamp, duplicate, bool(repeated & {"spf", "dkim", "dmarc"}),
                        from_addr, submitted_as, results.get("spf", "none"), results.get("dkim", "none"),
                        results.get("dmarc", "none"), tuple(dkim_passes), dkim_aligned, trusted_fails,
-                       dmarc_reason)
+                       dmarc_reason, spf_aligned)
 
 
 _DKIM_DATED_RE = re.compile(r"(?:^|[^0-9])20[0-3][0-9](?:[-_]?(?:0[1-9]|1[0-2])(?:[-_]?(?:0[1-9]|[12][0-9]|3[01]))?)?(?:$|[^0-9])")
@@ -1756,7 +1785,7 @@ def auth_summary(msg: EmailMessage, authserv_id: str, own_domain: str = "") -> d
     own = (own_domain or "").strip().lower()
     edge = trusted_auth_results(msg, authserv_id)
     out = {"spf": edge.spf, "dkim": edge.dkim, "dmarc": edge.dmarc,
-           "dkim_aligned": edge.dkim_aligned,
+           "dkim_aligned": edge.dkim_aligned, "spf_aligned": edge.spf_aligned,
            "stamped": edge.stamp == "matched", "authserv": authserv_id,
            "submitted_as": edge.submitted_as,
            "local_submission": (_in_domain(edge.submitted_as, own) and _in_domain(edge.from_addr, own)),
@@ -5053,6 +5082,10 @@ _CALLBACK_LURE_PHRASES: tuple[str, ...] = (
     "helpdesk number",
     "toll-free",
     "refund department",
+    "unauthorized charge",
+    "cancel subscription",
+    "refund request",
+    "billing support",
     # Dutch
     "bel direct om te annuleren",
     "bel ons direct",
@@ -5063,6 +5096,8 @@ _CALLBACK_LURE_PHRASES: tuple[str, ...] = (
     "annuleren binnen 24 uur",
     "klantenservice bellen",
     "terugbetaling aanvragen",
+    "onrechtmatige afschrijving",
+    "abonnement opzeggen",
     # German
     "rufen sie sofort an",
     "sofort anrufen",
@@ -5072,6 +5107,8 @@ _CALLBACK_LURE_PHRASES: tuple[str, ...] = (
     "gebührenfreie hotline",
     "rückerstattung telefonisch",
     "um diese abbuchung zu stornieren",
+    "unberechtigte abbuchung",
+    "abo kündigen",
 )
 
 _CALLBACK_ACTION_RE = re.compile(
@@ -5088,11 +5125,13 @@ def extract_callback_signals(
     sender_domain: str = "",
     extra_text: str = "",
 ) -> dict:
-    """Detect linkless callback phishing (TOAD) cues without persisting raw phone numbers.
+    """Detect callback phishing (TOAD) and refund/dispute phone lures without persisting raw phone numbers.
 
-    Returns `{matched, zero_external_links, phone_count, cue_hits}` where `matched` is True
-    only when there are zero external HTTP links, at least one prominent phone number in
-    body/OCR text, and clear billing/renewal/support callback lure phrasing.
+    Returns `{matched, lure_detected, zero_external_links, phone_count, has_call_verb, cue_hits}`:
+    - `matched`: True only when there are zero external HTTP links, >=1 prominent phone number,
+      and strong callback lure phrasing (used for Stage-1 linkless TOAD signal).
+    - `lure_detected`: True whenever >=1 phone number combines with refund/dispute/callback
+      cues or an explicit call verb, even when links are present (used by Stage-2 safety gates).
     """
     sender_reg = registrable_domain(sender_domain) if sender_domain else ""
     external_links = 0
@@ -5132,15 +5171,17 @@ def extract_callback_signals(
             phone_norms.add(digits)
 
     phone_count = len(phone_norms)
-    matched = bool(
-        zero_external_links
-        and phone_count >= 1
+    lure_detected = bool(
+        phone_count >= 1
         and (len(cue_hits) >= 2 or (len(cue_hits) >= 1 and has_call_verb))
     )
+    matched = bool(zero_external_links and lure_detected)
     return {
         "matched": matched,
+        "lure_detected": lure_detected,
         "zero_external_links": zero_external_links,
         "phone_count": phone_count,
+        "has_call_verb": has_call_verb,
         "cue_hits": cue_hits,
     }
 

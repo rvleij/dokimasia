@@ -776,11 +776,13 @@ class NoBaselineByteIdentityTest(unittest.TestCase):
             # Presentation/classification metadata additions aren't part of the frozen detector contract.
             self.assertIsInstance(out.pop('signal_codes'), list, name)
             self.assertIsInstance(out['auth'].pop('dkim_aligned'), bool, name)
+            self.assertIsInstance(out['auth'].pop('spf_aligned'), bool, name)
             self.assertIsInstance(out['facts'].pop('subject'), str, name)
             out = {k: v for k, v in out.items() if k not in (
                 'raises', 'relation_kind', 'link_mismatch_hosts', 'link_mismatch_reasons',
                 'link_occurrences_incomplete', 'link_host_candidates', 'sister_domain_candidates',
-                'own_auth', 'trusted_bulk',
+                'own_auth', 'trusted_bulk', 'brand_mismatch_brands', 'callback_signals_observed',
+                'ocr_timed_out', 'attachment_budget_exceeded',
             )}
             self.assertEqual(json.loads(json.dumps(out, default=str, sort_keys=True)),
                              expected, f"{name} drifted from the pre-baseline snapshot")

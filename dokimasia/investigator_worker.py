@@ -123,6 +123,26 @@ def catchup_queue_watermark(cfg) -> int:
     return max(DEFAULT_CATCHUP_QUEUE_WATERMARK, effective_concurrency(cfg) * 4)
 
 
+def _cap_evidence_refs(refs: Any, *, limit: int = 10) -> list[str]:
+    """Deduplicate and bound evidence_refs while guaranteeing all `contract:*` refs are preserved."""
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in (refs or ()):
+        if not isinstance(item, str):
+            continue
+        tok = item.strip()
+        if not tok or tok in seen:
+            continue
+        seen.add(tok)
+        deduped.append(tok)
+    if len(deduped) <= limit:
+        return deduped
+    contract_refs = [r for r in deduped if r.startswith("contract:")]
+    other_refs = [r for r in deduped if not r.startswith("contract:")]
+    keep_other = max(0, limit - len(contract_refs))
+    return other_refs[:keep_other] + contract_refs
+
+
 @dataclass
 class _RehydratedDecision:
     level: int = 0
@@ -389,6 +409,37 @@ def build_job_payload(
         safe_sig["reviewed_provider_collision"] = True
     if "upgrade_evidence_bound" in signals:
         safe_sig["upgrade_evidence_bound"] = signals["upgrade_evidence_bound"] is True
+    if signals.get("brand_mismatch_brands"):
+        safe_sig["brand_mismatch_brands"] = [
+            str(b).strip()[:80]
+            for b in (signals.get("brand_mismatch_brands") or ())[:5]
+            if str(b or "").strip()
+        ]
+    cb_obs_raw = signals.get("callback_signals_observed")
+    if isinstance(cb_obs_raw, dict):
+        safe_sig["callback_signals_observed"] = {
+            "matched": bool(cb_obs_raw.get("matched")),
+            "lure_detected": bool(cb_obs_raw.get("lure_detected")),
+            "zero_external_links": bool(cb_obs_raw.get("zero_external_links")),
+            "phone_count": int(cb_obs_raw.get("phone_count") or 0),
+            "has_call_verb": bool(cb_obs_raw.get("has_call_verb")),
+            "cue_hits": [
+                str(c).strip()[:64]
+                for c in (cb_obs_raw.get("cue_hits") or ())[:6]
+                if str(c or "").strip()
+            ],
+            "suppressed_for_mature": bool(cb_obs_raw.get("suppressed_for_mature")),
+        }
+    if signals.get("ocr_timed_out") or ocr_timed_out:
+        safe_sig["ocr_timed_out"] = True
+    if signals.get("attachment_budget_exceeded"):
+        safe_sig["attachment_budget_exceeded"] = True
+    if signals.get("attachment_active_content"):
+        safe_sig["attachment_active_content"] = [
+            {"kind": str(a.get("kind") or "")[:32], "reasons": [str(r)[:64] for r in (a.get("reasons") or ())[:5]]}
+            for a in (signals.get("attachment_active_content") or ())[:5]
+            if isinstance(a, dict)
+        ]
     safe_facts = {
         "from_addr": str(facts.get("from_addr") or ""),
         "from_domain": str(facts.get("from_domain") or ""),
@@ -410,10 +461,12 @@ def build_job_payload(
         "novelty_only": bool(getattr(verdict, "novelty_only", False)),
         "claimed_prior_encounter": bool(getattr(verdict, "claimed_prior_encounter", False)),
         "shape_requests_complete": bool(getattr(verdict, "shape_requests_complete", False)),
+        "asks_for_complete": bool(getattr(verdict, "asks_for_complete", False)),
         "claimed_org": str(getattr(verdict, "claimed_org", "") or "")[:120],
         "sender_brand_fit": str(getattr(verdict, "sender_brand_fit", "unknown") or "unknown"),
         "payment_kind": str(getattr(verdict, "payment_kind", "none") or "none"),
         "payment_fields_missing": bool(getattr(verdict, "payment_fields_missing", False)),
+        "payment_fields_explicit": bool(getattr(verdict, "payment_fields_explicit", False)),
         "bill": dict(getattr(verdict, "bill", None) or {}) if isinstance(getattr(verdict, "bill", None), dict) else None,
     }
     safe_decision = {
@@ -614,10 +667,12 @@ def _rehydrate_verdict(raw: dict | None) -> Verdict:
         novelty_only=bool(v.get("novelty_only")),
         claimed_prior_encounter=bool(v.get("claimed_prior_encounter")),
         shape_requests_complete=v.get("shape_requests_complete") is True,
+        asks_for_complete=v.get("asks_for_complete") is True,
         claimed_org=str(v.get("claimed_org") or ""),
         sender_brand_fit=str(v.get("sender_brand_fit") or "unknown"),
         payment_kind=str(v.get("payment_kind") or "none"),
         payment_fields_missing=bool(v.get("payment_fields_missing")),
+        payment_fields_explicit=v.get("payment_fields_explicit") is True,
     )
 
 
@@ -2246,6 +2301,8 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             worker_incomplete_reasons.append("ocr_text_missing")
         if handoff.adjudication.pdf_has_text and share_pdf and not pdf_excerpt:
             worker_incomplete_reasons.append("pdf_text_missing")
+        if handoff.adjudication.pdf_has_text and not share_pdf:
+            signals["pdf_text_unshared"] = True
         worker_incomplete_reasons.extend(
             evidence.replay_incomplete_reasons(
                 payload, cfg=cfg, mailbox=mailbox, raw=raw, msg=msg,
@@ -2525,6 +2582,8 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                             outcome = "keep_human"
                             contract = _fail_closed_iban_context(contract, "unverified_or_changed_iban")
 
+                raw_trace_refs = list(contract.get("evidence_refs") or trace.get("evidence_refs") or ())
+                capped_trace_refs = _cap_evidence_refs(raw_trace_refs, limit=10)
                 cur.execute(
                     """INSERT INTO dokimasia.investigator_trace
                         (job_id, mailbox, verdict, confidence, pivot_detected,
@@ -2544,7 +2603,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                         contract.get("blocked_reason"),
                         str(trace.get("summary") or "")[:400],
                         list(trace.get("reasoning") or ())[:5],
-                        list(contract.get("evidence_refs") or trace.get("evidence_refs") or ())[:10],
+                        capped_trace_refs,
                         _pg_json(list(trace.get("tool_calls") or ())),
                         str(trace.get("model") or "")[:120],
                         int(trace.get("tokens_in") or 0),
@@ -2681,6 +2740,10 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                     for k in (contract.get("disputed_asks_cleared") or ())
                     if isinstance(k, str) and k in investigator.INVESTIGATOR_ASK_KEYS
                 ]
+                contract_refs_out = [
+                    r for r in capped_trace_refs
+                    if isinstance(r, str) and r.startswith("contract:")
+                ]
                 if outbox_outcome == "upgrade":
                     tool_rdap_y, tool_ct_y = investigator._extract_tool_domain_young_flags(
                         trace.get("tool_evidence") or {}
@@ -2700,13 +2763,18 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                         WHERE job_id = %s""",
                         (_pg_json(upgrade_meta), job_id),
                     )
-                elif cleared_asks and outbox_outcome in ("soft_clear", "iban_verified_clear", "iban_observed_clear"):
+                elif (cleared_asks or contract_refs_out) and outbox_outcome in ("soft_clear", "iban_verified_clear", "iban_observed_clear"):
+                    clear_patch: dict[str, Any] = {}
+                    if cleared_asks:
+                        clear_patch["disputed_asks_cleared"] = cleared_asks
+                    if contract_refs_out:
+                        clear_patch["contract_evidence_refs"] = contract_refs_out
                     cur.execute(
                         """UPDATE dokimasia.investigator_job
                         SET status = 'completed', lease_until = NULL, finished_at = now(),
-                            payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{disputed_asks_cleared}', %s::jsonb, true)
+                            payload = COALESCE(payload, '{}'::jsonb) || %s::jsonb
                         WHERE job_id = %s""",
-                        (_pg_json(cleared_asks), job_id),
+                        (_pg_json(clear_patch), job_id),
                     )
                 else:
                     cur.execute(
@@ -4479,6 +4547,15 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
             ]
             if cleared_asks:
                 patch["disputed_asks_cleared"] = list(dict.fromkeys(cleared_asks))
+        raw_contract_refs = payload.get("contract_evidence_refs")
+        if isinstance(raw_contract_refs, (list, tuple)):
+            c_refs = [
+                str(r).strip()
+                for r in raw_contract_refs
+                if isinstance(r, str) and str(r).strip().startswith("contract:")
+            ]
+            if c_refs:
+                patch["evidence_refs"] = list(dict.fromkeys(c_refs))
         if checked_detail:
             patch["checked"] = checked_detail == "checked"
             patch["checked_detail"] = checked_detail

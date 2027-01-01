@@ -2710,7 +2710,26 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
 
     # Behavioral Profiling v2: Linkless callback phishing (TOAD) — soft review, zero raw phone storage.
     callback_hit_meta: dict | None = None
+    callback_observed_meta: dict | None = None
     callback_matched = isinstance(callback_signals, Mapping) and callback_signals.get("matched")
+    if isinstance(callback_signals, Mapping):
+        cb_cues_all = [str(c)[:64] for c in (callback_signals.get("cue_hits") or ())[:6] if c]
+        cb_phone_n = int(callback_signals.get("phone_count") or 0)
+        cb_call_verb = bool(callback_signals.get("has_call_verb"))
+        cb_lure = bool(
+            callback_signals.get("lure_detected")
+            if "lure_detected" in callback_signals
+            else (cb_phone_n >= 1 and (len(cb_cues_all) >= 1 or cb_call_verb))
+        )
+        callback_observed_meta = {
+            "matched": bool(callback_matched),
+            "lure_detected": cb_lure,
+            "zero_external_links": bool(callback_signals.get("zero_external_links")),
+            "phone_count": cb_phone_n,
+            "has_call_verb": cb_call_verb,
+            "cue_hits": cb_cues_all,
+            "suppressed_for_mature": False,
+        }
     if (
         callback_matched
         and not trusted_bulk
@@ -2738,6 +2757,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     elif not isinstance(callback_signals, Mapping):
         trace.check("callback_phishing_candidate", "skipped", "input_unavailable")
     elif callback_matched:
+        if callback_observed_meta is not None:
+            callback_observed_meta["suppressed_for_mature"] = True
         trace.check("callback_phishing_candidate", "suppressed", "sender_ineligible")
     else:
         trace.check("callback_phishing_candidate", "no_match", "criteria_not_met")
@@ -2929,7 +2950,11 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         result['link_occurrences_incomplete'] = True
     if ocr_hosts_external: result['ocr_link_hosts'] = ocr_hosts_external
     if ocr_lookalike_domains: result['ocr_lookalike_domains'] = ocr_lookalike_domains
+    if att_findings.get('ocr_timed_out'): result['ocr_timed_out'] = True
+    if att_findings.get('budget_exceeded'): result['attachment_budget_exceeded'] = True
+    if mismatch: result['brand_mismatch_brands'] = sorted(set(mismatch))
     if callback_hit_meta: result['callback_phishing'] = callback_hit_meta
+    if callback_observed_meta is not None: result['callback_signals_observed'] = callback_observed_meta
 
     from .policy import is_high_confidence_hard
     vt_flagged_hosts = {

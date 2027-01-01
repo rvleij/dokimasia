@@ -582,6 +582,8 @@ def build_independent_model_view(
     }
     if "dkim_aligned" in a:
         auth_view["dkim_aligned"] = bool(a.get("dkim_aligned"))
+    if "spf_aligned" in a:
+        auth_view["spf_aligned"] = bool(a.get("spf_aligned"))
     dmarc_reason = _clean_str(a.get("dmarc_reason") or "", 32)
     if dmarc_reason:
         auth_view["dmarc_reason"] = dmarc_reason
@@ -632,6 +634,22 @@ def build_independent_model_view(
         dossier["brand_verified"] = True
     if pre.get("verified_apple_relay") is True or sig.get("verified_apple_relay") is True:
         dossier["verified_apple_relay"] = True
+    bm_brands = [
+        _clean_str(b, 80)
+        for b in (sig.get("brand_mismatch_brands") or ())[:5]
+        if _clean_str(b, 80)
+    ]
+    if bm_brands:
+        dossier["brand_mismatch_brands"] = bm_brands
+    cb_obs = sig.get("callback_signals_observed")
+    if isinstance(cb_obs, dict) and (cb_obs.get("lure_detected") or cb_obs.get("matched")):
+        dossier["callback_lure_observed"] = {
+            "lure_detected": bool(cb_obs.get("lure_detected")),
+            "phone_count": int(cb_obs.get("phone_count") or 0),
+            "has_call_verb": bool(cb_obs.get("has_call_verb")),
+            "cue_hits": [_clean_str(c, 64) for c in (cb_obs.get("cue_hits") or ())[:6] if _clean_str(c, 64)],
+            "zero_external_links": bool(cb_obs.get("zero_external_links")),
+        }
 
     lm_hosts = _clean_domain_list(sig.get("link_mismatch_hosts"))
     if lm_hosts:

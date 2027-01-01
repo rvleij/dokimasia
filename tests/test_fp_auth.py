@@ -48,7 +48,7 @@ class TrustedStampTest(unittest.TestCase):
                 self.assertEqual(features.auth_diagnostics(msg, server, auth),
                                  dict(auth_stamp=status, dkim_state=dkim, dmarc_state=dmarc, dkim_aligned=aligned))
                 self.assertEqual(auth, original)
-                self.assertEqual(set(auth), {"spf", "dkim", "dmarc", "dkim_aligned", "stamped", "authserv",
+                self.assertEqual(set(auth), {"spf", "spf_aligned", "dkim", "dmarc", "dkim_aligned", "stamped", "authserv",
                                              "submitted_as", "local_submission", "local_mta_injected",
                                              "dkim_signed"})
 
