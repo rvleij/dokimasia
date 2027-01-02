@@ -837,8 +837,8 @@ class PortalLocalizationTests(unittest.TestCase):
                 active_tab="mail",
                 trail=("Flux de messages", "/mail", "Détails du message"),
             )
-            self.assertIn("/language?lang=fr", nav_html)
-            self.assertIn('aria-current="true">FR</a>', nav_html)
+            self.assertIn('popovertarget="lang-popover"', nav_html)
+            self.assertIn('<a href="/language?lang=fr" aria-current="true"><span class="picker-label">Français</span><span class="picker-code">FR</span></a>', nav_html)
             self.assertIn("Retour à Flux de messages", nav_html)
 
             # Overview
@@ -924,7 +924,8 @@ class PortalLocalizationTests(unittest.TestCase):
                         self.assertNotIn(bad, page_html)
             self.assertIn("Ouvrir le dossier #42", detail_html)
             self.assertIn("Exécutions de l’enquêteur IA", inv_html)
-            self.assertIn("Répartition des verdicts", stats_html)
+            self.assertIn("Verdicts (30 derniers jours)", stats_html)
+            self.assertIn("Flux de courriels et décisions (30 derniers jours)", stats_html)
             self.assertIn("Flux de messages", stream_html)
             # PR #281 French brand_mismatch_risk parity check
             self.assertIn("facture ou de paiement", i18n.lookup("DIAGNOSTICS_REASONS", "brand_mismatch_risk"))

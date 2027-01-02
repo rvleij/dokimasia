@@ -502,3 +502,21 @@ CREATE TABLE IF NOT EXISTS inbox_catchup_state (
   updated_at timestamp with time zone NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS portal_user_prefs (
+  actor_id text PRIMARY KEY
+    CHECK (actor_id <> '' AND length(actor_id) <= 128),
+  language text
+    CHECK (language IS NULL OR language IN ('en', 'nl', 'de', 'fr')),
+  selected_mailbox text
+    CHECK (
+      selected_mailbox IS NULL
+      OR selected_mailbox = ''
+      OR (
+        length(selected_mailbox) BETWEEN 1 AND 64
+        AND selected_mailbox ~ '^[A-Za-z0-9._-]+$'
+      )
+    ),
+  updated_at timestamp with time zone NOT NULL DEFAULT now()
+);
+
+
