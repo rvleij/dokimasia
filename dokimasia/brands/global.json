@@ -31,7 +31,8 @@
         "amazon.es",
         "amazon.it",
         "amazon.be",
-        "amazon.ca"
+        "amazon.ca",
+        "aws.com"
       ],
       "shared_service_domains": ["amazonaws.com"],
       "shortener_domains": ["amzn.to"],

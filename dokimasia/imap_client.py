@@ -59,12 +59,18 @@ _SPAM_DISCOVERY_SEGMENTS = frozenset({
     "junk e-mail",
     "junk-e-mail",
     "spam",
+    "spams",
     "spamverdacht",
     "ongewenst",
     "ongewenste email",
     "ongewenste e-mail",
     "unerwünscht",
     "unerwuenscht",
+    "indésirables",
+    "indesirables",
+    "courrier indésirable",
+    "courrier indesirable",
+    "pourriel",
 })
 
 

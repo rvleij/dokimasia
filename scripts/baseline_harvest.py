@@ -94,7 +94,7 @@ RETRY_BACKOFF = (1, 2, 4, 8, 16, 32)
 SOCK_TIMEOUT = 45
 MONTHS = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
-_REPLY_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd|aw|antw|sv)\s*(?:\[\d+\])?\s*:\s*)+", re.I)
+_REPLY_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd|aw|antw|sv|tr|rép|réf)\s*(?:\[\d+\])?\s*:\s*)+", re.I)
 _ENCODED_WORD = re.compile(r"=\?[^\s?]+\?[BbQq]\?[^\s?]*?=")   # RFC2047: =?charset?B/Q?data?=
 _MSGID = re.compile(r"<[^<>\s@]+@[^<>\s]+>")
 _TOKEN = re.compile(r"[^\W\d_]+", re.UNICODE)     # letters incl. Cyrillic; no digits, no `_`

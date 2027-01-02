@@ -142,6 +142,15 @@ class WorkerOcrUnitTests(unittest.TestCase):
             with patch.dict(os.environ, {"TESSDATA_PREFIX": td, "DOKIMASIA_OCR_LANGS": "fra+spa"}, clear=False):
                 self.assertEqual(worker._ocr_langs_and_tessdata(), ("eng+nld+deu", td))
 
+    def test_ocr_french_traineddata_is_detected_and_selectable(self):
+        with tempfile.TemporaryDirectory() as td:
+            for lang in ("eng", "nld", "deu", "fra"):
+                (Path(td) / f"{lang}.traineddata").write_bytes(b"ok")
+            with patch.dict(os.environ, {"TESSDATA_PREFIX": td, "DOKIMASIA_OCR_LANGS": ""}, clear=False):
+                self.assertEqual(worker._ocr_langs_and_tessdata(), ("eng+nld+deu+fra", td))
+            with patch.dict(os.environ, {"TESSDATA_PREFIX": td, "DOKIMASIA_OCR_LANGS": "fra+eng"}, clear=False):
+                self.assertEqual(worker._ocr_langs_and_tessdata(), ("fra+eng", td))
+
     def test_ocr_pixmap_caps_text_and_handles_timeout_or_nonzero(self):
         with pymupdf.open(stream=_render_png("Hi"), filetype="png") as doc:
             pix = doc[0].get_pixmap(colorspace=pymupdf.csGRAY, alpha=False)
@@ -347,12 +356,12 @@ class SandboxEnvAndSchemaTests(unittest.TestCase):
             cmd_no_td = at.sandbox_command("png")
         self.assertIn("--setenv OMP_THREAD_LIMIT 1", " ".join(cmd_no_td))
         self.assertNotIn("TESSDATA_PREFIX", cmd_no_td)
-        self.assertNotIn("DOKIMASIA_OCR_LANGS", cmd_no_td)
+        self.assertIn("--setenv DOKIMASIA_OCR_LANGS fra", " ".join(cmd_no_td))
 
         with patch.object(at, "_tessdata_dir", return_value="/usr/share/tesseract-ocr/5/tessdata"), \
-             patch.dict(os.environ, {"DOKIMASIA_OCR_LANGS": " deu , eng , bogus "}, clear=False):
+             patch.dict(os.environ, {"DOKIMASIA_OCR_LANGS": " deu , eng , fra , bogus "}, clear=False):
             cmd_langs = at.sandbox_command("png")
-        self.assertIn("--setenv DOKIMASIA_OCR_LANGS deu+eng", " ".join(cmd_langs))
+        self.assertIn("--setenv DOKIMASIA_OCR_LANGS deu+eng+fra", " ".join(cmd_langs))
 
     def _roundtrip_external(self, response_obj: dict) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
@@ -551,11 +560,21 @@ class InspectAttachmentsOcrAndRetentionTests(unittest.TestCase):
         from dokimasia.integrity import EXTRACTOR_FILES
         self.assertEqual(len(EXTRACTOR_FILES), 6)
         df = (ROOT / "deploy/Dockerfile.extractor").read_text(encoding="utf-8")
-        for pkg in ("tesseract-ocr", "tesseract-ocr-eng", "tesseract-ocr-nld", "tesseract-ocr-deu"):
+        for pkg in ("tesseract-ocr", "tesseract-ocr-eng", "tesseract-ocr-nld", "tesseract-ocr-deu", "tesseract-ocr-fra"):
             self.assertIn(pkg, df)
 
 
 class RealSandboxOcrTests(unittest.TestCase):
+    @unittest.skipUnless(worker._find_tesseract(), "tesseract binary not installed in test environment")
+    def test_real_bwrap_sandbox_uses_french_ocr(self):
+        with patch.dict(os.environ, {"DOKIMASIA_OCR_LANGS": "fra"}, clear=False):
+            if worker._ocr_langs_and_tessdata()[0] != "fra":
+                self.skipTest("French traineddata not installed")
+            result = at.extract_sandboxed("png", _render_png("Vérification de sécurité"))
+        self.assertEqual(result["status"], "ok", result)
+        self.assertTrue(result.get("ocr_used"), result)
+        self.assertIn("sécurité", result.get("ocr_text", "").casefold())
+
     @unittest.skipUnless(worker._find_tesseract(), "tesseract binary not installed in test environment")
     def test_real_bwrap_sandbox_recovers_iban_and_host_from_png_and_scanned_pdf(self):
         png = _render_png(f"Invoice {VALID_IBAN} https://example.org")
@@ -599,7 +618,7 @@ class AttachmentDiagnosticsTests(unittest.TestCase):
         token = channel.telemetry_callback.set(capture)
         self.addCleanup(channel.telemetry_callback.reset, token)
         self.page = dict(page_no=1, render_ms=3, ocr_ms=7, ocr_chars=0, width=500, height=800,
-                         outcome='cpu_limit', ocr_langs='deu+eng')
+                         outcome='cpu_limit', ocr_langs='eng+nld+deu+fra')
         self.stats = dict(pages=[self.page], qr_failed=False, links_failed=True)
         self.timing = dict(lock_wait_ms=5, exec_ms=30, total_ms=35)
 
@@ -659,7 +678,7 @@ class AttachmentDiagnosticsTests(unittest.TestCase):
         self.assertTrue(first['links_failed'])
         self.assertEqual(first['size_bytes'], 600)
         self.assertEqual(first['lock_wait_ms'], 5)
-        self.assertEqual(first['ocr_langs'], 'deu+eng')
+        self.assertEqual(first['ocr_langs'], 'eng+nld+deu+fra')
 
     def test_disconnected_reply_and_recorder_exception_do_not_invent_ocr(self):
         msg = EmailMessage()

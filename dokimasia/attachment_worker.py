@@ -22,7 +22,7 @@ MAX_OCR_HOSTS = 10
 OCR_TEXT_MIN_CHARS = 40
 OCR_TIMEOUT_S = 12
 OCR_TOTAL_TIMEOUT_S = 15
-_ALLOWED_OCR_LANGS = ("eng", "nld", "deu")
+_ALLOWED_OCR_LANGS = ("eng", "nld", "deu", "fra")
 MAX_LINK_HOSTS = 20
 MAX_XML_NODES = 10_000
 MAX_IMAGE_DIM = 4096
@@ -207,7 +207,7 @@ def _find_tesseract() -> str:
 
 
 def _ocr_langs_and_tessdata() -> tuple[str, str]:
-    """Detect installed subset of eng/nld/deu traineddata without writing to disk."""
+    """Detect installed subset of eng/nld/deu/fra traineddata without writing to disk."""
     candidates: list[str] = []
     env_prefix = (os.environ.get("TESSDATA_PREFIX") or "").strip()
     if env_prefix:

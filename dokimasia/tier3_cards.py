@@ -210,7 +210,7 @@ def _apply_feedback(cur, row, p, action, now, dossier):
     loc_label = label if active == 'nl' else str(
         i18n.lookup('CARD_TIER3_CHOICES', action, (label, ''), lang=active)[0]
     )
-    prefix = {'en': 'Human answer', 'de': 'Menschliche Antwort'}.get(active, 'Menselijk antwoord')
+    prefix = {'en': 'Human answer', 'de': 'Menschliche Antwort', 'fr': 'Réponse humaine'}.get(active, 'Menselijk antwoord')
     dossier = (dossier or '').strip()
     dossier += ('\n\n' if dossier else '') + f'{prefix} {choice}: {loc_label}'
     stamp = datetime.fromtimestamp(now, timezone.utc).isoformat()

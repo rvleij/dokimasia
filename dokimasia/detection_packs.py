@@ -34,6 +34,7 @@ DEFAULT_TAXONOMY_PACKS: tuple[str, ...] = (
     "taxonomy_global",
     "taxonomy_nl",
     "taxonomy_de",
+    "taxonomy_fr",
 )
 
 _PACK_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")

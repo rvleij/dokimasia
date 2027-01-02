@@ -782,8 +782,10 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             str(msg.get("Subject", "")), body, from_domain=domain, brand_domains=brand_sets,
         )
     )
+    _cb_pdf_local = str(attachment_findings.get("pdf_text_excerpt") or "")
+    _cb_extra = "\n".join(p for p in (ocr_excerpt, _cb_pdf_local) if p)
     callback_signals = features.extract_callback_signals(
-        body, all_links, sender_domain=domain, extra_text=ocr_excerpt,
+        body, all_links, sender_domain=domain, extra_text=_cb_extra,
     )
     is_cold_pre = not (known["heard_from"] or known["sent_to"])
     pre_mb_surprise = tone_mod.evaluate_mailbox_surprise(
@@ -1738,6 +1740,35 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         evidence['model_contact']['sender_brand_fit'] = verdict.sender_brand_fit
     if verdict.payment_kind == 'autopay_or_prepaid' and (verdict.asks_for or {}).get('payment'):
         evidence['model_contact']['payment_kind_mismatch'] = True
+    if getattr(verdict, 'category', '') == 'bill':
+        _bc_auth = sig.get('auth') or {}
+        _bc_bill = getattr(verdict, 'bill', None) if isinstance(getattr(verdict, 'bill', None), dict) else {}
+        _bc_has_iban = bool(
+            payment.get('accounts')
+            or payment.get('unknown_accounts')
+            or str(_bc_bill.get('iban') or '').strip()
+        )
+        _bc_brands = list(sig.get('brand_mismatch_brands') or ())
+        if not _bc_brands:
+            _bc_brands = sorted(set(sigmod.claimed(facts.get('display_name') or '', brand_sets)))
+        _bc_link_hosts = sorted({
+            h for item in (all_links or ())
+            if isinstance(item, dict) and (h := features.safe_url_hostname(item.get('href')))
+        })[:20]
+        evidence['billing_continuity'] = {
+            'v': 1,
+            'payment_kind': str(getattr(verdict, 'payment_kind', 'none') or 'none'),
+            'has_invoice_data': bool(bills.has_invoice_data(_bc_bill)),
+            'has_iban': _bc_has_iban,
+            'asks_any': bool(any((verdict.asks_for or {}).values())),
+            'claimed_brands': [str(b)[:80] for b in _bc_brands[:5] if b],
+            'reply_to_domain': str(facts.get('reply_domain') or '').strip().lower()[:120],
+            'link_hosts': _bc_link_hosts,
+            'dmarc_pass': bool(_bc_auth.get('dmarc') == 'pass' and _bc_auth.get('stamped') is True),
+            'dkim_aligned': bool(_bc_auth.get('dkim') == 'pass' and _bc_auth.get('dkim_aligned') is True),
+            'spf_pass': bool(_bc_auth.get('spf') == 'pass'),
+            'spf_aligned': bool(_bc_auth.get('spf_aligned') is True),
+        }
     blocked_alert = any("geblokkeerd (kaart)" in h for h in (sig.get("hits") or []))
 
     def emit_alert(*, bill_warning=None):

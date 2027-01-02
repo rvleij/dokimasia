@@ -3,12 +3,15 @@ split public tactic packs, and non-Mailcow IMAP compatibility (Fastmail/Dovecot 
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import io
 import email
 import email.policy
 import json
 import os
 import re
+import runpy
 import sys
 import tempfile
 import unittest
@@ -259,6 +262,61 @@ class BilingualI18nTests(unittest.TestCase):
                         ops.finish_digest("📬 **Dokimasia — 1 mails in 24 hours**\nFrom: bad@evil.test\nOpen: https://mg.example.test/", 1765000000.0)
 
 
+    def test_french_summary_preserves_untranslated_keys(self):
+        self.assertEqual(ops.summary_verdict_label("future_verdict", "fr"), "future_verdict")
+        report = {"mailbox_profiles_v2": {"archetype_counts": {"future_archetype": 2}}}
+        with mock.patch.object(wcr, "_VALID_ARCHETYPES", {"future_archetype"}):
+            self.assertIn("future_archetype 2", wcr.format_matrix_summary(report, lang="fr"))
+
+    def test_french_digest_and_weekly_round_trip_through_privacy_guards(self):
+        digest_main = runpy.run_path(str(ROOT / "scripts/dokimasia-digest.py"))["main"]
+        store = mock.Mock()
+        store.digest_mails.return_value = [{"verdict": "phishing"}, {"verdict": "unknown"}]
+        store.digest_bills.return_value = [object()]
+        notifier = mock.Mock()
+        notifier.send.return_value = "test-event"
+        report = {
+            "week": "2026-W49",
+            "verdicts_7d": {"total": 2, "by_verdict": {"phishing": 1, "overig": 1}},
+            "signals_30d": {"url_userinfo": {"total": 1}},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            config_path = _write_instance(state, language="fr")
+            with (mock.patch.dict(os.environ, {
+                      instance.INSTANCE_CONFIG_ENV: str(config_path),
+                      "DOKIMASIA_ALERTS_AFTER": "1765000000",
+                  }),
+                  mock.patch.dict(digest_main.__globals__, {
+                      "open_ledger": mock.Mock(return_value=store),
+                      "_pending_iban_receipts": mock.Mock(return_value=1),
+                  }),
+                  mock.patch.object(ops, "STATE", state),
+                  mock.patch("dokimasia.notify.get_notifier", return_value=notifier)):
+                with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                    self.assertEqual(digest_main(["--user", "robin"]), 0)
+                digest = stdout.getvalue().strip()
+                summary = wcr.format_matrix_summary(report)
+                self.assertIn("2 messages en 24 heures", digest)
+                self.assertIn("Hameçonnage : 1", digest)
+                self.assertIn("Hameçonnage 1", summary)
+                self.assertIn("arobase", summary)
+                self.assertIn("Ouvrir", digest)
+                self.assertTrue(wcr.is_privacy_safe_summary(summary))
+                ops.finish_digest(digest, 1765000000.0)
+                ops.finish_weekly_calibration(summary, 1765000000.0)
+                self.assertEqual(notifier.send.call_count, 2)
+
+                (state / "digest-outbox.json").unlink()
+                (state / "weekly-calibration-outbox.json").unlink()
+                self.assertFalse(wcr.is_privacy_safe_summary(summary.replace("Hameçonnage 1", "test@example.test")))
+                with self.assertRaisesRegex(ValueError, "privacy-safe"):
+                    ops.finish_digest(digest.replace("Hameçonnage : 1", "test@example.test"), 1765000000.0)
+                with self.assertRaisesRegex(ValueError, "privacy-safe"):
+                    ops.finish_weekly_calibration(summary.replace("Hameçonnage 1", "test@example.test"), 1765000000.0)
+                self.assertEqual(notifier.send.call_count, 2)
+
+
 class PublicTacticPacksTests(unittest.TestCase):
     def test_tactic_packs_are_valid_and_pii_free(self):
         email_re = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -275,7 +333,11 @@ class PublicTacticPacksTests(unittest.TestCase):
         self.assertTrue(all(item["lang"] == "en" for item in en_items))
         self.assertTrue(all(item["lang"] == "nl" for item in nl_items))
 
-        for item in both_items:
+        fr_items, _ = seed_tactic_memory.load_public_tactics(packs=["fr"])
+        self.assertGreaterEqual(len(fr_items), 5)
+        self.assertTrue(all(item["lang"] == "fr" for item in fr_items))
+
+        for item in both_items + fr_items:
             blob = json.dumps(item, ensure_ascii=False)
             self.assertIsNone(email_re.search(blob), f"email found in {item['tactic_key']}")
             self.assertIsNone(iban_re.search(blob), f"IBAN found in {item['tactic_key']}")
@@ -293,6 +355,10 @@ class PublicTacticPacksTests(unittest.TestCase):
             p_nl = _write_instance(Path(td), language="nl", brands_packs=["global", "nl"])
             with mock.patch.dict(os.environ, {instance.INSTANCE_CONFIG_ENV: str(p_nl)}):
                 self.assertEqual(seed_tactic_memory.default_tactic_packs(), ("global-en", "nl"))
+
+            p_fr = _write_instance(Path(td), language="fr", brands_packs=["global", "fr"])
+            with mock.patch.dict(os.environ, {instance.INSTANCE_CONFIG_ENV: str(p_fr)}):
+                self.assertEqual(seed_tactic_memory.default_tactic_packs(), ("global-en", "fr"))
 
 
 class _MockImapConn:
@@ -483,6 +549,27 @@ class TrilingualI18nAndSwitcherTests(unittest.TestCase):
             self.assertIn("English", investigator.build_investigator_system_prompt("nonce-en"))
         with i18n.use_language("nl"):
             self.assertIn("Dutch", investigator.build_investigator_system_prompt("nonce-nl"))
+
+    def test_french_model_text_with_canonical_verdicts(self):
+        from dokimasia import investigator
+
+        with i18n.use_language("fr"):
+            self.assertIn("natural French", classify.system_prompt())
+            self.assertIn("natural French", classify.second_opinion_system_prompt())
+            self.assertIn("reasoning` in concise French", investigator.build_investigator_system_prompt("nonce-fr"))
+            parsed = classify.parse_second_opinion(json.dumps({
+                "verdict": "legitimate", "confidence": 0.9, "summary": "Facture habituelle.",
+                "reasoning": ["Le fournisseur est connu."],
+            }))
+            self.assertEqual(parsed["verdict"], "legitiem")
+            self.assertEqual(parsed["summary"], "Facture habituelle.")
+            self.assertEqual(parsed["reasoning"], ["Le fournisseur est connu."])
+            unknown = classify.parse_second_opinion('{"verdict":"inconnu","confidence":1}')
+            self.assertEqual((unknown["verdict"], unknown["confidence"]), ("onbeslist", 0.0))
+            self.assertIn("Certitude insuffisante", unknown["summary"])
+        failure = investigator._fail_closed_result("wall_clock_timeout", lang="fr")
+        self.assertIn("L’investigation", failure["summary"])
+        self.assertEqual(failure["error"], "wall_clock_timeout")
 
     def test_portal_language_switcher_sets_cookie_and_blocks_open_redirect(self):
         import http.client

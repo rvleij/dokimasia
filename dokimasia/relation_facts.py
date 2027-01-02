@@ -14,11 +14,11 @@ WINDOW = timedelta(days=90)
 FOLLOW = timedelta(days=7)
 FRESH = timedelta(hours=2)
 MID = re.compile(r'<[^<>\s@]+@[^<>\s@]+>\Z')
-PREFIX = re.compile(r'^\s*(?:(?:re|fw|fwd|aw|antw|sv)\s*(?:\[\d+\])?\s*:\s*)+', re.I)
+PREFIX = re.compile(r'^\s*(?:(?:re|fw|fwd|aw|antw|sv|tr|rép|réf)\s*(?:\[\d+\])?\s*:\s*)+', re.I)
 WORDS = re.compile(r'[^\W\d_]+', re.UNICODE)
 # Only generic single tokens reach a connector. Strip probable addresses, URLs and
 # dotted names before tokenizing, rather than extracting words from their components.
-# Curated zero-PII multilingual vocabulary (EN + NL + DE) covering all 15 canonical intents.
+# Curated zero-PII multilingual vocabulary (EN + NL + DE + FR) covering all 15 canonical intents.
 ALLOW = frozenset((
     # Billing & payments
     'invoice', 'factuur', 'rechnung', 'payment', 'betaling', 'zahlung',
@@ -55,6 +55,14 @@ ALLOW = frozenset((
     'update', 'message', 'newsletter', 'nieuwsbrief', 'nieuws', 'news',
     'digest', 'promo', 'offer', 'aanbieding', 'sale', 'discount', 'korting',
     'rabatt',
+    # French generic subject terms (no names or addresses)
+    'facture', 'paiement', 'quittance', 'remboursement', 'relance', 'devis',
+    'commande', 'livraison', 'colis', 'expédition', 'réservation', 'annulation',
+    'assurance', 'échéance', 'impôt', 'imposition', 'déclaration', 'revenus',
+    'résultat', 'école', 'inscription', 'bulletin', 'candidature', 'emploi',
+    'recrutement', 'salaire', 'adhésion', 'cotisation', 'loyer', 'entretien',
+    'médecin', 'hôpital', 'pharmacie', 'ordonnance', 'santé', 'soins',
+    'sécurité', 'connexion', 'vérification', 'actualités', 'réduction',
 ))
 
 

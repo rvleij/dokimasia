@@ -16,8 +16,8 @@ Think of Dokimasia as a private second pair of eyes on your inbox. It watches in
 - **Fast screening with deep follow-up:** Every arriving email is screened in under ~2 seconds using deterministic checks and a fast triage model. Uncertain messages (~5–15% of traffic) are handed to a background AI Investigator equipped with read-only mailbox search, DNS/domain-age checks, and optional website IBAN verification.
 - **Deterministic safety seatbelt:** Prompt injection hidden inside an email can never clear hard security findings—such as a failed brand authentication check, a changed bank account number, a lookalike domain, a malicious link, or an active attachment payload.
 - **Conversation, contact & payment memory:** Learns each mailbox's normal correspondents, writing patterns, and bank accounts (including a read-only 180-day backfill) without storing raw email bodies or OCR text in PostgreSQL. Spots reply-address shifts, dormant-thread revivals, display-name impersonation, and swapped IBANs while staying quiet on routine mail and newsletters.
-- **Offline attachment inspection & `Sent` Watch:** An optional offline sandbox (no network access) inspects PDFs, QR codes, images via offline OCR (`en`/`nl`/`de`), SVGs, calendar invites, and Office files. Outbound `Sent` Watch alerts you immediately if you reply to a suspected phishing thread.
-- **Private web portal & flexible alerts:** Review flagged mail, approve or revoke bank accounts, and inspect timelines in English, Dutch, or German. Push alerts via `ntfy`, Home Assistant/webhooks, Telegram, or Matrix; expose the portal privately via Tailscale Serve, built-in password login, or a reverse proxy.
+- **Offline attachment inspection & `Sent` Watch:** An optional offline sandbox (no network access) inspects PDFs, QR codes, images via offline OCR (`eng`/`nld`/`deu`/`fra`), SVGs, calendar invites, and Office files. Outbound `Sent` Watch alerts you immediately if you reply to a suspected phishing thread.
+- **Private web portal & flexible alerts:** Review flagged mail, approve or revoke bank accounts, and inspect timelines in English, Dutch, German, or French. Push alerts via `ntfy`, Home Assistant/webhooks, Telegram, or Matrix; expose the portal privately via Tailscale Serve, built-in password login, or a reverse proxy.
 
 ---
 
@@ -155,7 +155,7 @@ Start in `mode = "dark"` (observe-only), review verdicts at `http://127.0.0.1:87
 | [**Attachment Sandbox**](docs/attachment-extraction.md) & [**A2A Agents**](docs/a2a-agents.md) | Offline PDF/OCR/Office extraction sandbox and optional personal/specialist agent integration |
 | [**Hosting Guides**](docs/hosting-tailscale.md) | [Tailscale Serve](docs/hosting-tailscale.md), [LAN password login](docs/hosting-lan-session.md), [Reverse Proxy / SSO](docs/hosting-reverse-proxy.md), and [Home Assistant Alerts](docs/home-assistant.md) |
 | [**Detection, Benchmarks & Diagnostics**](docs/false-positive-replay.md) | [Campaigns & Floods](docs/campaign-metadata.md), [False-positive replay](docs/false-positive-replay.md), [Case Diagnostics](docs/case-diagnostics.md), [Portal Choices](docs/flag-answers.md), and [Commercial Comparison](docs/commercial-comparison.md) |
-| [**Changelog**](CHANGELOG.md) & [**Release Notes**](docs/releases/v2026.12.26.1.md) | Release history, latest notes, and [`docs/releases/TEMPLATE.md`](docs/releases/TEMPLATE.md) |
+| [**Changelog**](CHANGELOG.md) & [**Release Notes**](docs/releases/v2027.1.1.md) | Release history, latest notes, and [`docs/releases/TEMPLATE.md`](docs/releases/TEMPLATE.md) |
 | [**Security Policy**](SECURITY.md) & [**Contributing**](CONTRIBUTING.md) | Responsible disclosure, safety invariants, tests, and [`docs/development-flow.md`](docs/development-flow.md) |
 
 ---

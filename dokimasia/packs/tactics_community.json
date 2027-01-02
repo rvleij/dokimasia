@@ -2,7 +2,7 @@
   "pack_version": 1,
   "pack_type": "tactics",
   "name": "tactics_community",
-  "description": "Declarative ReDoS-free community phishing & BEC tactic rules covering English, Dutch, and German lures.",
+  "description": "Declarative ReDoS-free community phishing & BEC tactic rules covering English, Dutch, German, and French lures.",
   "rules": [
     {
       "id": "bec_bank_change_urgency",
@@ -426,6 +426,134 @@
         "melden sie sich an um die rechnung",
         "rechnung im dokumentenportal offnen",
         "zahlungsavis herunterladen"
+      ],
+      "min_matches": 2,
+      "requires_external_link": true,
+      "requires_abused_saas": false,
+      "requires_attachment_exts": []
+    },
+    {
+      "id": "fr_ameli_impersonation",
+      "lang": "fr",
+      "category": "phishing",
+      "severity": "soft",
+      "description": "French ameli impersonation payment or credential lure",
+      "required_asks": [],
+      "subject_any": [
+        "carte vitale",
+        "assurance maladie"
+      ],
+      "body_any": [
+        "renouveler votre carte",
+        "frais de livraison",
+        "mettre à jour votre carte"
+      ],
+      "min_matches": 2,
+      "requires_external_link": true,
+      "requires_abused_saas": false,
+      "requires_attachment_exts": []
+    },
+    {
+      "id": "fr_caf_impersonation",
+      "lang": "fr",
+      "category": "phishing",
+      "severity": "soft",
+      "description": "French caf impersonation payment or credential lure",
+      "required_asks": [],
+      "subject_any": [
+        "prime caf",
+        "allocation caf",
+        "dossier caf"
+      ],
+      "body_any": [
+        "confirmer vos coordonnées bancaires",
+        "mettre à jour votre dossier",
+        "renseigner votre carte bancaire"
+      ],
+      "min_matches": 2,
+      "requires_external_link": true,
+      "requires_abused_saas": false,
+      "requires_attachment_exts": []
+    },
+    {
+      "id": "fr_impots_impersonation",
+      "lang": "fr",
+      "category": "phishing",
+      "severity": "soft",
+      "description": "French impots impersonation payment or credential lure",
+      "required_asks": [],
+      "subject_any": [
+        "remboursement d’impôt",
+        "remboursement d'impôt",
+        "direction générale des finances publiques"
+      ],
+      "body_any": [
+        "saisir vos coordonnées bancaires",
+        "confirmer votre carte bancaire",
+        "remboursement en attente"
+      ],
+      "min_matches": 2,
+      "requires_external_link": true,
+      "requires_abused_saas": false,
+      "requires_attachment_exts": []
+    },
+    {
+      "id": "fr_chronopost_impersonation",
+      "lang": "fr",
+      "category": "phishing",
+      "severity": "soft",
+      "description": "French chronopost impersonation payment or credential lure",
+      "required_asks": [],
+      "subject_any": [
+        "chronopost"
+      ],
+      "body_any": [
+        "frais de livraison",
+        "frais de douane",
+        "reprogrammer la livraison"
+      ],
+      "min_matches": 2,
+      "requires_external_link": true,
+      "requires_abused_saas": false,
+      "requires_attachment_exts": []
+    },
+    {
+      "id": "fr_critair_impersonation",
+      "lang": "fr",
+      "category": "phishing",
+      "severity": "soft",
+      "description": "French critair impersonation payment or credential lure",
+      "required_asks": [],
+      "subject_any": [
+        "crit'air",
+        "crit’air"
+      ],
+      "body_any": [
+        "paiement immédiat",
+        "éviter une majoration",
+        "commander votre vignette"
+      ],
+      "min_matches": 2,
+      "requires_external_link": true,
+      "requires_abused_saas": false,
+      "requires_attachment_exts": []
+    },
+    {
+      "id": "fr_antai_impersonation",
+      "lang": "fr",
+      "category": "phishing",
+      "severity": "soft",
+      "description": "French antai impersonation payment or credential lure",
+      "required_asks": [],
+      "subject_any": [
+        "amende impayée",
+        "antai",
+        "avis de contravention"
+      ],
+      "body_any": [
+        "éviter la majoration",
+        "régler votre amende",
+        "paiement immédiat"
       ],
       "min_matches": 2,
       "requires_external_link": true,

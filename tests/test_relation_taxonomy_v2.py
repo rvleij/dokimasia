@@ -101,6 +101,7 @@ class DeclarativeTaxonomyPackTests(unittest.TestCase):
             ROOT / "dokimasia" / "packs" / "taxonomy_global.json",
             ROOT / "dokimasia" / "packs" / "taxonomy_nl.json",
             ROOT / "dokimasia" / "packs" / "taxonomy_de.json",
+            ROOT / "dokimasia" / "packs" / "taxonomy_fr.json",
         )
         tax_text = (ROOT / "dokimasia" / "taxonomy.py").read_text(encoding="utf-8").lower()
         for token in forbidden_domains:
@@ -123,6 +124,7 @@ class DeclarativeTaxonomyPackTests(unittest.TestCase):
             "dokimasia/packs/taxonomy_global.json",
             "dokimasia/packs/taxonomy_nl.json",
             "dokimasia/packs/taxonomy_de.json",
+            "dokimasia/packs/taxonomy_fr.json",
             "deploy/sql/002-universal-taxonomy-intents.sql",
         ):
             self.assertIn(rel, integrity.COMPONENTS["daemon"]["files"])
@@ -301,7 +303,14 @@ class MultilingualAllowPrivacyTests(unittest.TestCase):
         for leaked in ("johndoe", "evil", "billing", "acme", "corp", "secret", "nl91", "eur500"):
             self.assertNotIn(leaked, " ".join(features["terms"]))
 
-    def test_allow_covers_en_nl_de_tokens_and_respects_embedding_and_label_byte_bounds(self):
+    def test_french_terms_exclude_addresses_urls_and_names(self):
+        features, _ = rf.header_form(
+            "TR: Rép: facture de Zoé paiement@example.org https://example.org/colis échéance",
+            "sender@example.test", "example.test", "text/plain", False, False, "i",
+        )
+        self.assertEqual(features["terms"], ["facture", "échéance"])
+
+    def test_allow_covers_en_nl_de_fr_tokens_and_respects_embedding_and_label_byte_bounds(self):
         for token in (
             "invoice", "factuur", "rechnung",
             "payment", "betaling", "zahlung",
@@ -316,6 +325,7 @@ class MultilingualAllowPrivacyTests(unittest.TestCase):
             "hospital", "ziekenhuis", "krankenhaus",
             "notification", "melding", "benachrichtigung",
             "newsletter", "nieuwsbrief", "rabatt",
+            "facture", "paiement", "livraison", "échéance", "hôpital", "sécurité",
         ):
             self.assertIn(token, rf.ALLOW)
 

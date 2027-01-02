@@ -84,7 +84,8 @@ ENUMS = {
     'dmarc_state': AUTH_STATES,
     'kind': codes('pdf docx xlsx pptx png jpeg svg ics other'),
     'mime_bucket': codes('signature archive office image text message audio_video risky other'),
-    'ocr_langs': frozenset('+'.join(p) for n in (1, 2, 3) for p in permutations(('eng', 'nld', 'deu'), n)),
+    'ocr_langs': frozenset('+'.join(p) for n in (1, 2, 3, 4)
+                           for p in permutations(('eng', 'nld', 'deu', 'fra'), n)),
     'ocr_fail_reason': OCR_FAILURES,
     'choice': codes('''deep_investigate review_spam review_legitimate review_unsure review_safe
                       review_phishing review_suspicious junk hold unflag_restore legitimate spam

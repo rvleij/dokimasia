@@ -661,11 +661,7 @@ def review_context(cur, d, row):
 def _profile_choices(d, src, eligible, v3, *, bound=False):
     from . import i18n
     lang = i18n.active_language()
-    no_mail = (
-        review_feedback.NO_MAIL_EFFECT if lang == 'nl'
-        else ('Keine Postfachänderung und kein Spam-Training.' if lang == 'de'
-              else 'No mailbox change and no spam training.')
-    )
+    no_mail = i18n.t('review.no_mail_effect_short', lang=lang)
     if eligible:
         effects = review_feedback.preview(d, src, allow_learning=True)
     else:

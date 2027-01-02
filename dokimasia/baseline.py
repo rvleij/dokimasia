@@ -441,7 +441,7 @@ def raising_devs(dev, relation: dict | None = None, *,
 # Identical to scripts/baseline_harvest.py (the single source of truth for the STORED
 # format; this copy exists so the daemon package does not import from scripts/). Pinned
 # equal by test_baseline.TestHarvestParity.
-_REPLY_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd|aw|antw|sv)\s*(?:\[\d+\])?\s*:\s*)+", re.I)
+_REPLY_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd|aw|antw|sv|tr|rép|réf)\s*(?:\[\d+\])?\s*:\s*)+", re.I)
 _TOKEN = re.compile(r"[^\W\d_]+", re.UNICODE)     # letters incl. Cyrillic; no digits, no `_`
 
 

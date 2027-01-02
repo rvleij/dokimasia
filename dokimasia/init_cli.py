@@ -356,7 +356,7 @@ def initialize_workspace(
     resolved_authserv = authserv_id.strip() or preset["authserv_id"]
     spam_folder = preset["spam_folder"]
     rspamd_literal = preset["rspamd_headers"]
-    brand_packs = {"nl": ["global", "nl"], "de": ["global", "de"]}.get(language, ["global"])
+    brand_packs = {"nl": ["global", "nl"], "de": ["global", "de"], "fr": ["global", "fr"]}.get(language, ["global"])
 
     root = pathlib.Path(target_dir).resolve()
     env_path = root / ".env"

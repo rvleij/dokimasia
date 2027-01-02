@@ -171,10 +171,10 @@ def _valid_page(page):
             return False
     if 'ocr_langs' in page:
         langs = page['ocr_langs']
-        if not isinstance(langs, str) or len(langs) > 11:
+        if not isinstance(langs, str) or len(langs) > 15:
             return False
         parts = langs.split('+')
-        if len(parts) != len(set(parts)) or not set(parts) <= {'eng', 'nld', 'deu'}:
+        if len(parts) != len(set(parts)) or not set(parts) <= {'eng', 'nld', 'deu', 'fra'}:
             return False
     return bool(page['ocr_chars']) == (page['outcome'] == 'ok')
 

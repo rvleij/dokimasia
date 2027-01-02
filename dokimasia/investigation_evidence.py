@@ -68,7 +68,7 @@ def edge_auth(msg, cfg, mailbox):
 
 
 _LEGACY_AUTH_KEYS = frozenset({"spf", "dkim", "dmarc", "stamped", "local_submission", "local_mta_injected"})
-_AUTH_KEYS = _LEGACY_AUTH_KEYS | {"dkim_aligned", "dmarc_reason"}
+_AUTH_KEYS = _LEGACY_AUTH_KEYS | {"dkim_aligned", "spf_aligned", "dmarc_reason"}
 _DMARC_REASONS = frozenset({"pass", "fail", "explicit_none", "absent", "alignment_rejected", "malformed", "unavailable"})
 
 
@@ -78,7 +78,7 @@ def safe_auth(auth):
     raw_reason = str(auth.get("dmarc_reason") or "").strip().lower()
     out = {
         **{k: auth[k] if auth.get(k) in results else "other" for k in ("spf", "dkim", "dmarc")},
-        **{k: auth.get(k) is True for k in ("stamped", "local_submission", "local_mta_injected", "dkim_aligned")},
+        **{k: auth.get(k) is True for k in ("stamped", "local_submission", "local_mta_injected", "dkim_aligned", "spf_aligned")},
     }
     if raw_reason in _DMARC_REASONS:
         out["dmarc_reason"] = raw_reason
@@ -86,13 +86,13 @@ def safe_auth(auth):
 
 
 def auth_matches(recorded, current) -> bool:
-    """Compare auth snapshots while staying backwards-compatible with pre-dkim_aligned/dmarc_reason rows."""
+    """Compare auth snapshots while staying backwards-compatible with pre-dkim_aligned/spf_aligned/dmarc_reason rows."""
     if not isinstance(recorded, dict) or not isinstance(current, dict):
         return False
     if not (set(recorded) <= _AUTH_KEYS and set(current) <= _AUTH_KEYS):
         return False
     shared_keys = set(_LEGACY_AUTH_KEYS)
-    for opt in ("dkim_aligned", "dmarc_reason"):
+    for opt in ("dkim_aligned", "spf_aligned", "dmarc_reason"):
         if opt in recorded and opt in current:
             shared_keys.add(opt)
     return all(recorded.get(k) == current.get(k) for k in shared_keys)

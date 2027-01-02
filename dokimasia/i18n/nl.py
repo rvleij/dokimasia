@@ -639,7 +639,7 @@ STRINGS = {
         "reply_redirect_sensitive_ask": "Antwoordomleiding naar webmail gecombineerd met gevoelig verzoek",
         "off_channel_sensitive_ask": "Verzoek om ander kanaal gecombineerd met gevoelig verzoek",
         "unverified_auth_payment": "Betaalverzoek miste geverifieerde afzenderauthenticatie",
-        "brand_mismatch_risk": "Geclaimd merk past niet bij afzenderdomein met gevoelig verzoek of freemail",
+        "brand_mismatch_risk": "Geclaimd merk past niet bij afzenderdomein met factuur-/betaalcontext, gevoelig verzoek of freemail",
         "opaque_wrapper_auth_unverified": "Ondoorzichtige clicktracker miste geverifieerde DMARC-pass op eigen domein",
         "opaque_wrapper_ungrounded": "Ondoorzichtige clicktracker miste verificatie via een onderzoeks-tool",
         "opaque_wrapper_tracker_unproven": "Ondoorzichtige clicktracker miste historie, CNAME ESP of domeinleeftijd",
@@ -1267,7 +1267,7 @@ STRINGS = {
     "FEED_LABELS": {
         "disposable_email": "Wegwerpdomeinen (disposable-email-domains)",
         "openphish_host": "OpenPhish actieve phishinghosts",
-        "public_tactics": "Gecureerde NL/EN aanvalspatronen",
+        "public_tactics": "Gecureerde NL/EN/FR aanvalspatronen",
     },
     "portal.measured.none": "Geen extra risicokenmerken vastgelegd",
     "portal.measured.standard": "Standaard doorgelaten zonder afwijkingen",
@@ -1537,7 +1537,7 @@ STRINGS = {
     "portal.learning.col.folder": "Map",
     "portal.learning.col.processed": "Verwerkt / overgeslagen",
     "portal.learning.col.window": "Venster",
-    "portal.learning.packs_summary": "Community-detectiepacks ({saas} SaaS-domeinen · {rules} EN/NL tactiekregels)",
+    "portal.learning.packs_summary": "Community-detectiepacks ({saas} SaaS-domeinen · {rules} EN/NL/FR tactiekregels)",
     "portal.learning.packs_saas_heading": "Misbruikte SaaS-domeinen per categorie",
     "portal.learning.packs_rules_heading": "Declaratieve tactiekregels",
     "review.anchor.label": "Dit is een legitieme mail — en leg IBAN {iban} vast als betaalanker",
@@ -1625,7 +1625,7 @@ STRINGS = {
     "portal.stats.maturity_empty": "Nog geen gespreksprofielen beschikbaar.",
     "portal.stats.col.tier": "Relatieniveau",
     "portal.stats.packs_row_saas": "Community SaaS-misbruikpack (lokaal JSON)",
-    "portal.stats.packs_row_tactics": "Community EN/NL tactiekregels (lokaal JSON)",
+    "portal.stats.packs_row_tactics": "Community EN/NL/FR tactiekregels (lokaal JSON)",
     "portal.stats.pack_loaded": "Geladen",
     "portal.stats.signal_heading": "Signaalprecisie op beoordeelde kaarten (30 dagen)",
     "portal.stats.signal_heading_short": "Signaalprecisie (30 dagen)",
@@ -1698,7 +1698,7 @@ STRINGS = {
         "reply_redirect_sensitive_ask": "Het bericht leidt antwoorden om naar webmail terwijl het om gevoelige gegevens of betaling vraagt.",
         "off_channel_sensitive_ask": "Het bericht vraagt over te stappen naar een ander kanaal gecombineerd met een gevoelig verzoek.",
         "unverified_auth_payment": "Dit betaal- of factuurverzoek miste geverifieerde afzenderauthenticatie.",
-        "brand_mismatch_risk": "Het geclaimde merk past niet bij het afzenderdomein in combinatie met een gevoelig verzoek of webmailafzender.",
+        "brand_mismatch_risk": "Het geclaimde merk past niet bij het afzenderdomein in combinatie met een factuur- of betaalcontext, gevoelig verzoek of webmailafzender.",
         "pivot_unresolved": "Een onopgeloste gesprekswending spreekt automatische vrijgave tegen en vereist menselijke controle.",
         "unresolved_sensitive_ask": "De onderzoeker vond een onopgelost gevoelig verzoek dat automatische vrijgave voorkomt.",
         "opaque_wrapper_auth_unverified": "De ondoorzichtige clicktracker miste een geverifieerde DMARC-pass op een eigen afzenderdomein.",
@@ -1857,6 +1857,7 @@ STRINGS = {
     "digest.iban_receipts": "IBAN-verificaties: {n}",
 
     # Weekly calibration summary (privacy-safe aggregate only)
+    "investigator.failed_closed": "Het onderzoek kon niet veilig worden afgerond ({reason}).",
     "weekly.header": "📊 **Dokimasia Weekoverzicht — week {week}**",
     "weekly.verdicts": "Gezin (7d): {total} mails",
     "weekly.decisions": "Besluiten (7d): {total} beoordeeld ({scam} terecht scam/spam · {fp} vals-positief)",
@@ -1952,6 +1953,10 @@ STRINGS = {
         "review_self": "Doe niets, ik handel het zelf af",
     },
     "review.remember_suffix": " — onthoud dit patroon",
+    "review.no_mail_effect": "Deze mail en de bestaande vlag blijven ongewijzigd. Geen blokkade, geen Junk-verplaatsing en geen rspamd-training.",
+    "review.no_mail_effect_short": "Deze mail en de bestaande vlag blijven ongewijzigd. Geen blokkade, geen Junk-verplaatsing en geen rspamd-training.",
+    "review.replace_sender_label": "Dit vervangt het huidige afzenderlabel voor deze mailbox.",
+    "review.learn_after_execution": "Bij geslaagde uitvoering slaat Dokimasia dit exacte patroon op.",
     "review.valid_effect": "Dokimasia slaat je oordeel “legitiem” op, zet de mail terug naar INBOX als deze in quarantaine stond en verwijdert Dokimasias eigen vlag (menselijke vlaggen blijven ongemoeid).",
     "review.spam_move": (
         "Dokimasia slaat je spam-oordeel op en zet de verplaatsing naar Junk in de wachtrij. "

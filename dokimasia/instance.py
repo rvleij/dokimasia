@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 log = logging.getLogger("dokimasia.instance")
 _WARNED_DEPRECATED_KEYS: set[tuple[str, str]] = set()
 INSTANCE_CONFIG_ENV = "DOKIMASIA_INSTANCE_CONFIG"
-SUPPORTED_LANGUAGES = ("en", "nl", "de")
+SUPPORTED_LANGUAGES = ("en", "nl", "de", "fr")
 SUPPORTED_ROLES = ("operator", "member")
 SUPPORTED_AUTH_MODES = ("disabled", "basic_session", "tailscale", "forward_auth", "local_single_user")
 SUPPORTED_NOTIFY_BACKENDS = ("none", "ntfy", "webhook", "telegram", "matrix")
@@ -755,7 +755,7 @@ class InstanceDetectionPacksCfg:
     custom_saas_file: str = ""
     tactic_packs: tuple[str, ...] = ("tactics_community",)
     custom_tactic_file: str = ""
-    taxonomy_packs: tuple[str, ...] = ("taxonomy_global", "taxonomy_nl", "taxonomy_de")
+    taxonomy_packs: tuple[str, ...] = ("taxonomy_global", "taxonomy_nl", "taxonomy_de", "taxonomy_fr")
     custom_taxonomy_file: str = ""
 
     def __post_init__(self) -> None:
@@ -787,7 +787,7 @@ def parse_detection_packs_table(raw: object) -> InstanceDetectionPacksCfg:
         custom_tactic_file=_expect_str(raw, "custom_tactic_file", "detection_packs", "").strip(),
         taxonomy_packs=_expect_str_list(
             raw, "taxonomy_packs", "detection_packs",
-            ("taxonomy_global", "taxonomy_nl", "taxonomy_de"),
+            ("taxonomy_global", "taxonomy_nl", "taxonomy_de", "taxonomy_fr"),
         ),
         custom_taxonomy_file=_expect_str(raw, "custom_taxonomy_file", "detection_packs", "").strip(),
     )
@@ -1263,7 +1263,7 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
         custom_tactic_file=_expect_str(dp_raw, "custom_tactic_file", "detection_packs", ""),
         taxonomy_packs=_expect_str_list(
             dp_raw, "taxonomy_packs", "detection_packs",
-            ("taxonomy_global", "taxonomy_nl", "taxonomy_de"),
+            ("taxonomy_global", "taxonomy_nl", "taxonomy_de", "taxonomy_fr"),
         ),
         custom_taxonomy_file=_expect_str(dp_raw, "custom_taxonomy_file", "detection_packs", ""),
     )

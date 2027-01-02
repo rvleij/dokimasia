@@ -140,6 +140,7 @@ class DecisionHTTP(DecisionFixture, unittest.TestCase):
             '<a href="/language?lang=en">EN</a>'
             '<a href="/language?lang=nl" aria-current="true">NL</a>'
             '<a href="/language?lang=de">DE</a>'
+            '<a href="/language?lang=fr">FR</a>'
             '</div>'
         )
         import dokimasia as _mg

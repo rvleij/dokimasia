@@ -156,3 +156,23 @@ class FalsePositiveDiagnosticsTest(TestCase):
         self.assertIn('Tweede modeloordeel (legitiem)', page)
         self.assertNotIn('Overige blokkades', page)
         self.assertNotIn('Gevolgen voor het postvak', page)
+
+    def test_multiple_stage2_blockers_remain_visible_in_diagnostics_across_langs(self):
+        events = [
+            {'stage': 'evidence_contract', 'outcome': 'ok', 'metrics': {
+                'verdict': 'safe',
+                'contract_outcome': 'keep_human',
+                'contract_reason': 'no_deterministic_lowering_contract',
+                'blocked_reason': 'brand_mismatch_risk',
+                'blocked_reasons': ['brand_mismatch_risk', 'unverified_auth_payment', 'external_payment_link'],
+            }},
+        ]
+        analysis = {'runs': [{'kind': 'investigation', 'outcome': 'review', 'events': events}]}
+        for lang in i18n.SUPPORTED:
+            with self.subTest(language=lang), i18n.use_language(lang):
+                page = diagnostics_pages.timeline(analysis)
+                cat = i18n.catalog(lang)
+                self.assertIn(cat['DIAGNOSTICS_EXTRA_BLOCKERS']['brand_mismatch_risk'], page)
+                self.assertIn(cat['DIAGNOSTICS_EXTRA_BLOCKERS']['unverified_auth_payment'], page)
+                self.assertIn(cat['LOWERING_BLOCKERS']['external_payment_link'], page)
+                self.assertEqual(page.count(cat['DIAGNOSTICS_EXTRA_BLOCKERS']['brand_mismatch_risk']), 1)

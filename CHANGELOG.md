@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2027.1.1] — Full French Support, Clearer Hold Explanations & Recurring Autopay Brand Continuity
+
+[Release notes](docs/releases/v2027.1.1.md) · [Upgrade guide](docs/updating.md)
+
+Standard in-place upgrade from `v2026.12.26.1` (Docker Compose >= 2.24.0; includes idempotent SQL migration `037-french-tactics.sql`). Includes 2 pull requests (linked in the release notes). First release of 2027 — thank you to `@Enach` for contributing French language and regional phishing support!
+
+### Portal Blocker Explanations, Brand Completeness & Recurring Autopay Continuity
+
+- **Decision Portal Stage-2 blocker surfacing (`dokimasia/decision_pages.py`, `dokimasia/i18n/{en,nl,de,fr}.py`):** Resolved `blocked_reason` across `LOWERING_BLOCKERS`, `DIAGNOSTICS_EXTRA_BLOCKERS`, and `CONTRACT_REASONS` whenever `contract_outcome == "keep_human"` and `contract_reason == "no_deterministic_lowering_contract"`, preserving the catalog split and surfacing concrete blocker copy (including invoice/payment context on `brand_mismatch_risk`) across the decision hero callout, investigator drawer, detail panel, and Investigated runs list.
+- **Verified corporate brand domain completeness (`dokimasia/brands/global.json`):** Added `aws.com` to the `Amazon` brand's exclusive `domains` list while keeping `amazonaws.com` in `shared_service_domains`.
+- **Stage-2 Contract 4 recurring passive autopay brand-continuity clearance (`dokimasia/investigator.py`, `dokimasia/investigator_worker.py`, `dokimasia/features.py`, `dokimasia/signals.py`, `dokimasia/main.py`):** Enabled direct-activated `contract:autopay_brand_continuity_clear` (`soft_clear` / `grounded_ai_clear`) exclusively inside Contract 4 (strictly excluded under `strict_personal`) for recurring `autopay_or_prepaid` bills with deterministic `brand_mismatch`, passing DMARC + explicitly aligned DKIM + non-failing SPF, aged non-shared sender domains, mature mailbox-scoped history anchored to a non-evicting independently accepted passive bill for the exact sender and canonical brand, all seven `asks_for` flags explicitly present and `false` in both stages, pre-suppression callback/refund/dispute lure preservation, complete attachment coverage, and verified passive statement links. Documented the narrow boundary update in `docs/architecture.md` and added 12 paired `brand_autopay_continuity` eval sequences plus 24 unit/PG17 tests.
+
+### Full French (`fr`) Localization & Regional Phishing Support
+
+- **End-to-end French localization (`dokimasia/i18n/fr.py`, `dokimasia/i18n/localize.py`, `dokimasia/classify.py`, `dokimasia/investigator.py`, `dokimasia/imap_context.py`, `dokimasia/imap_client.py`, `dokimasia/sent_watch.py`, `scripts/dokimasia-digest.py`):** Added full French (`fr`) UI, alert, digest, decision-notice, and Stage-1/Stage-2 prompt support, `dokimasia-init` French preset (`packs = ["global", "fr"]`), French IMAP Sent/Junk/Trash/Draft folder discovery, and French consumer ISP domains in `dokimasia/tone.py`.
+- **French regional detection packs, OCR & Migration `037` (`dokimasia/brands/fr.json`, `dokimasia/packs/taxonomy_fr.json`, `dokimasia/packs/tactics_community.json`, `deploy/tactics/fr.json`, `deploy/sql/037-french-tactics.sql`, `deploy/Dockerfile.extractor`):** Added the 26-brand French brand pack (`fr`), 12 French taxonomy rules (`taxonomy_fr`, included in default `taxonomy_packs`), 6 French phishing tactic rules and 6 curated public tactic-memory entries (extending `public_tactic_memory_lang_check` to `('nl', 'en', 'de', 'fr')`), French callback/action-URL sensors aligned with recurring autopay brand continuity, and `tesseract-ocr-fra` in `dokimasia-extractor`.
+
+---
+
 ## [2026.12.26.1] — Autopay Ask Alignment, Same-Domain Payment Anchor Continuity & Review-Verify Resilience
 
 [Release notes](docs/releases/v2026.12.26.1.md) · [Upgrade guide](docs/updating.md)

@@ -82,6 +82,15 @@ def _eval_field_archetypes() -> tuple[list[dict[str, Any]], list[dict[str, Any]]
                     now=NOW,
                 )
             }
+            callback_sigs = None
+            if case.extract_callback:
+                sender_dom_cb = str(facts.get("from_domain") or "").strip().lower()
+                callback_sigs = features.extract_callback_signals(
+                    features.body_text(msg),
+                    links,
+                    sender_domain=sender_dom_cb,
+                    extra_text=case.attachment_text or "",
+                )
             sig = signals.rule_signals(
                 msg,
                 brands=tuple(brands),
@@ -97,6 +106,7 @@ def _eval_field_archetypes() -> tuple[list[dict[str, Any]], list[dict[str, Any]]
                 personal_contact=False,
                 use_rspamd=True,
                 attachment_findings=case.attachment_findings,
+                callback_signals=callback_sigs,
             )
             if case.inspection_incomplete:
                 sig["inspection_incomplete"] = True
@@ -125,14 +135,48 @@ def _eval_field_archetypes() -> tuple[list[dict[str, Any]], list[dict[str, Any]]
                 payment=payment,
                 style_sample_n=case.history,
             )
-            inv_result = {
+            inv_result: dict[str, Any] = {
                 "verdict": case.stage2_verdict,
                 "confidence": case.stage2_confidence,
             }
-            tool_ev = {
+            if case.explicit_all_asks:
+                inv_result["asks_for"] = {k: (k in case.asks) for k in investigator.INVESTIGATOR_ASK_KEYS}
+                inv_result["asks_for_complete"] = True
+                inv_result["pivot_detected"] = False
+                inv_result["pivot_detected_explicit"] = True
+                inv_result["reasoning"] = ["Verified recurring billing continuity."]
+            if case.stage2_brand_justified is not None:
+                inv_result["brand_relationship_justified"] = bool(case.stage2_brand_justified)
+                inv_result["brand_relationship_justified_explicit"] = True
+            if case.stage2_evidence_refs is not None:
+                inv_result["evidence_refs"] = list(case.stage2_evidence_refs)
+
+            tool_ev: dict[str, Any] = {
                 "rdap": {"status": case.rdap_status},
                 "ct": {"status": case.ct_status},
             }
+            if case.billing_continuity_history is not None:
+                tool_ev["tools_called"] = ["get_baselines_and_payments"]
+                tool_ev["tool_outcomes"] = [{"tool": "get_baselines_and_payments", "status": "observed"}]
+                tool_ev["baselines"] = {
+                    "billing_continuity_history": case.billing_continuity_history,
+                    "trusted_link_hosts": [],
+                }
+
+            dom_rel = None
+            if case.domain_history_days is not None:
+                from dokimasia import public_suffix
+                s_dom = str(facts.get("from_domain") or "").strip().lower()
+                s_reg = public_suffix.registrable_domain(s_dom, require_known_suffix=True) or s_dom
+                dom_rel = {
+                    "dom": s_reg,
+                    "in_n": case.history,
+                    "out_n": case.sent,
+                    "in_junk": 0,
+                    "first_seen": datetime.now(timezone.utc) - timedelta(days=float(case.domain_history_days)),
+                }
+
+            mb_prof = {"policy_preset": case.policy_preset} if case.policy_preset else None
             contract = investigator.verify_evidence_contract(
                 phase1_level=decision.level,
                 phase1_verdict=verdict.verdict,
@@ -144,9 +188,12 @@ def _eval_field_archetypes() -> tuple[list[dict[str, Any]], list[dict[str, Any]]
                 rdap_young=case.rdap_young,
                 ct_young=case.ct_young,
                 relation=relation,
+                domain_relation=dom_rel,
                 links=links,
                 link_history=case.known_links,
                 identity_ctx=identity,
+                mailbox_profile=mb_prof,
+                has_attachments=case.has_attachments,
                 dsn_sent_status=case.dsn_sent_status,
             )
 
@@ -166,7 +213,23 @@ def _eval_field_archetypes() -> tuple[list[dict[str, Any]], list[dict[str, Any]]
                 "error": f"action {final_action} above max_action {case.max_action}",
             })
 
-        fp = _digest(asdict(case), raw.hex(), sorted(brands.keys()))
+        _opt_3b_defaults = {
+            "sender_brand_fit": None,
+            "claimed_org": None,
+            "explicit_all_asks": False,
+            "stage2_brand_justified": None,
+            "stage2_evidence_refs": None,
+            "domain_history_days": None,
+            "billing_continuity_history": None,
+            "has_attachments": None,
+            "policy_preset": None,
+            "extract_callback": False,
+        }
+        case_fp_dict = asdict(case)
+        for _k, _default in _opt_3b_defaults.items():
+            if case_fp_dict.get(_k) == _default:
+                case_fp_dict.pop(_k, None)
+        fp = _digest(case_fp_dict, raw.hex(), sorted(brands.keys()))
         blocked = list(contract.get("blocked_reasons") or [])
         br = str(contract.get("blocked_reason") or "").strip()
         if br and br not in blocked:

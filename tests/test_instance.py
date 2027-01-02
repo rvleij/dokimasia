@@ -206,7 +206,7 @@ class InstanceConfigTests(unittest.TestCase):
             ('[mailboxes.a]\naddress = "a@example.org"\n[portal]\nbind = "not-an-ip"\n', "bind"),
             # Core validation
             ('[instance]\ntimezone = "Mars/Olympus"\n[mailboxes.a]\naddress = "a@example.org"\n', "timezone"),
-            ('[instance]\nlanguage = "fr"\n[mailboxes.a]\naddress = "a@example.org"\n', "language"),
+            ('[instance]\nlanguage = "es"\n[mailboxes.a]\naddress = "a@example.org"\n', "language"),
             ('[instance]\nname = "Empty"\n', "at least one"),
             ('[mailboxes.a]\naddress = "dup@example.org"\n[mailboxes.b]\naddress = "DUP@example.org"\n', "duplicate"),
             ('[mailboxes.a]\naddress = "not-an-email"\n', "invalid email"),

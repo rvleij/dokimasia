@@ -639,7 +639,7 @@ STRINGS = {
         "reply_redirect_sensitive_ask": "Reply redirect to webmail paired with a sensitive request",
         "off_channel_sensitive_ask": "Off-channel request paired with a sensitive request",
         "unverified_auth_payment": "Payment request lacked verified sender authentication",
-        "brand_mismatch_risk": "Claimed brand mismatches sender domain with sensitive ask or freemail",
+        "brand_mismatch_risk": "Claimed brand mismatches sender domain with invoice/payment context, sensitive ask, or freemail",
         "opaque_wrapper_auth_unverified": "Opaque click tracker lacked verified DMARC pass on a non-shared domain",
         "opaque_wrapper_ungrounded": "Opaque click tracker lacked grounding tool verification",
         "opaque_wrapper_tracker_unproven": "Opaque click tracker lacked history, CNAME ESP, or aged domain proof",
@@ -1267,7 +1267,7 @@ STRINGS = {
     "FEED_LABELS": {
         "disposable_email": "Disposable domains (disposable-email-domains)",
         "openphish_host": "OpenPhish active phishing hosts",
-        "public_tactics": "Curated EN/NL attack patterns",
+        "public_tactics": "Curated EN/NL/FR attack patterns",
     },
     "portal.measured.none": "No extra risk traits recorded",
     "portal.measured.standard": "Passed normally without anomalies",
@@ -1537,7 +1537,7 @@ STRINGS = {
     "portal.learning.col.folder": "Folder",
     "portal.learning.col.processed": "Processed / skipped",
     "portal.learning.col.window": "Window",
-    "portal.learning.packs_summary": "Community detection packs ({saas} SaaS domains · {rules} EN/NL tactic rules)",
+    "portal.learning.packs_summary": "Community detection packs ({saas} SaaS domains · {rules} EN/NL/FR tactic rules)",
     "portal.learning.packs_saas_heading": "Abused SaaS domains by category",
     "portal.learning.packs_rules_heading": "Declarative tactic rules",
     "review.anchor.label": "This is a legitimate email — and save IBAN {iban} as a payment anchor",
@@ -1625,7 +1625,7 @@ STRINGS = {
     "portal.stats.maturity_empty": "No conversation identity profiles yet.",
     "portal.stats.col.tier": "Maturity tier",
     "portal.stats.packs_row_saas": "Community SaaS abuse pack (local JSON)",
-    "portal.stats.packs_row_tactics": "Community EN/NL tactic rules (local JSON)",
+    "portal.stats.packs_row_tactics": "Community EN/NL/FR tactic rules (local JSON)",
     "portal.stats.pack_loaded": "Loaded",
     "portal.stats.signal_heading": "Signal precision on reviewed cards (30 days)",
     "portal.stats.signal_heading_short": "Signal precision (30 days)",
@@ -1698,7 +1698,7 @@ STRINGS = {
         "reply_redirect_sensitive_ask": "The message redirects replies to a public webmail address while asking for sensitive data or payment.",
         "off_channel_sensitive_ask": "The message asks to move off-channel while requesting sensitive data or payment.",
         "unverified_auth_payment": "This payment or invoice request lacked verified sender authentication.",
-        "brand_mismatch_risk": "The claimed brand does not match the sender domain alongside a sensitive request or webmail sender.",
+        "brand_mismatch_risk": "The claimed brand does not match the sender domain alongside an invoice/payment context, sensitive request, or webmail sender.",
         "pivot_unresolved": "An unresolved conversation pivot contradicts automatic clearance and requires human review.",
         "unresolved_sensitive_ask": "The investigator detected an unresolved sensitive request that prevents automatic clearance.",
         "opaque_wrapper_auth_unverified": "The opaque click-tracking link lacked verified DMARC pass on a non-shared sender domain.",
@@ -1857,6 +1857,7 @@ STRINGS = {
     "digest.iban_receipts": "IBAN verifications: {n}",
 
     # Weekly calibration summary (privacy-safe aggregate only)
+    "investigator.failed_closed": "Investigation failed closed ({reason}).",
     "weekly.header": "📊 **Dokimasia Weekly Summary — week {week}**",
     "weekly.verdicts": "Overview (7d): {total} mails",
     "weekly.decisions": "Decisions (7d): {total} reviewed ({scam} confirmed scam · {fp} false positive)",
@@ -1951,6 +1952,10 @@ STRINGS = {
         "review_self": "Do nothing, I'll handle it myself",
     },
     "review.remember_suffix": " — remember this pattern",
+    "review.no_mail_effect": "This email and existing flags remain unchanged. No sender block, no Junk move, and no rspamd training.",
+    "review.no_mail_effect_short": "No mailbox change and no spam training.",
+    "review.replace_sender_label": "This replaces the current sender label for this mailbox.",
+    "review.learn_after_execution": "Upon verified execution, Dokimasia saves this exact pattern.",
     "review.valid_effect": "Dokimasia saves your legitimate verdict, restores the email to INBOX if quarantined, and clears Dokimasia's own flag (never touching human flags).",
     "review.spam_move": (
         "Dokimasia saves your spam verdict and queues moving this email to Junk. "

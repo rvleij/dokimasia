@@ -2,7 +2,7 @@
 
 This guide gets a self-hosted [Dokimasia](https://dokimasia.dev) stack running with Docker Compose in about 5 minutes.
 
-Dokimasia uses **PostgreSQL 17 + pgvector** (bundled in [`compose.yaml`](../compose.yaml)), pulls multi-arch (`linux/amd64` + `linux/arm64`) GHCR images by default, applies migrations automatically at startup, and supports **English** (`en`), **Dutch** (`nl`), and **German** (`de`).
+Dokimasia uses **PostgreSQL 17 + pgvector** (bundled in [`compose.yaml`](../compose.yaml)), pulls multi-arch (`linux/amd64` + `linux/arm64`) GHCR images by default, applies migrations automatically at startup, and supports **English** (`en`), **Dutch** (`nl`), **German** (`de`), and **French** (`fr`).
 
 ---
 
@@ -62,7 +62,7 @@ Update all three files before starting:
    ```bash
    python3 -m dokimasia.decision_access --hash-password
    ```
-2. **`config/instance.toml`**: set `[mailboxes.primary].address`, `[instance].timezone`, `[instance].language` (`en`, `nl`, or `de`), and `[portal].auth_mode`.
+2. **`config/instance.toml`**: set `[mailboxes.primary].address`, `[instance].timezone`, `[instance].language` (`en`, `nl`, `de`, or `fr`), and `[portal].auth_mode`. Add `"fr"` to `[brands].packs` to enable the regional French brand pack.
 3. **`config/mailboxes/primary.toml`**: set `[imap].host`, `[imap].mailbox`, **`[imap].authserv_id`** (exact hostname before `;` in your provider's topmost `Authentication-Results` header), `[folders].spam` (`"auto"`, `"Spam"`, or `"Junk"`), and `[llm]`.
 
 Then generate and verify the scoped service environment lists and egress allowlist (repeat this after any TOML `*_env` or provider URL change):
@@ -174,7 +174,7 @@ docker compose -f compose.yaml -f compose.isolated.yaml up -d
 
 ### Offline Attachment Sandbox (`--profile attachments`)
 
-Inspect PDFs, QR codes, images via offline Tesseract OCR (`eng`/`nld`/`deu`), `.svg`, `.ics`, and Office XML inside a `network_mode: none` + `bubblewrap` container:
+Inspect PDFs, QR codes, images via offline Tesseract OCR (`eng`/`nld`/`deu`/`fra`), `.svg`, `.ics`, and Office XML inside a `network_mode: none` + `bubblewrap` container:
 
 ```bash
 # Set [features].attachment_extractor = true in config/instance.toml, then:
@@ -216,13 +216,15 @@ docker compose up -d egress-proxy dokimasia
 
 With `DOKIMASIA_RELATION_LIVE_KEY` (or `DEEPINFRA_API_KEY`) set in `.env` and `egress-proxy` updated via `service_env`:
 
+List all packs you want to keep active in one command. For example, to enable the global, Dutch, and French playbooks together, run:
+
 ```bash
-docker compose exec ops python scripts/seed_tactic_memory.py --packs global-en,nl
+docker compose exec ops python scripts/seed_tactic_memory.py --packs global-en,nl,fr
 ```
 
 ### Custom Brand & Detection Packs (Optional)
 
-Built-in brand packs (`global`, `nl`, `de`) use the **Brand Packs v2** schema (`pack_version: 2`, `pack_type: "brands"`) separating exclusive sender `domains`, `shared_service_domains`, `shortener_domains`, risk `tier` (`critical`, `high`, `standard`), and built-in ICANN `.brand` TLDs (custom packs can never weaken built-in exclusive domains or assert arbitrary TLDs).
+Built-in brand packs (`global`, `nl`, `de`, `fr`) use the **Brand Packs v2** schema (`pack_version: 2`, `pack_type: "brands"`) separating exclusive sender `domains`, `shared_service_domains`, `shortener_domains`, risk `tier` (`critical`, `high`, `standard`), and built-in ICANN `.brand` TLDs (custom packs can never weaken built-in exclusive domains or assert arbitrary TLDs).
 
 Place custom `[brands].custom_file` or `[detection_packs].custom_{saas,tactic,taxonomy}_file` packs under `config/custom/` and reference them with portable container paths (for example `/config/custom/brands-custom.toml`) or config-relative paths (`custom/brands-custom.toml`) rather than host-absolute paths. `config/custom/` is mounted read-only on `dokimasia` and `admin` only (and scoped per mailbox in `compose.isolated.yaml`). Starting in `v2026.12.25`, per-mailbox inline `[brands]` additions (`names`, `[brands.domains]`) inherit **additively** on top of `instance.toml`'s `[brands]` (`packs` and `custom_file`) by default (including isolated worker mounts); set `replace_instance_packs = true` in a mailbox TOML only if you explicitly want legacy replacement semantics.
 

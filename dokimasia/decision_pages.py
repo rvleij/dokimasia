@@ -402,11 +402,11 @@ def _navigation(selected, *, active_tab='overview', trail=None, show_status=Fals
     crumb = ''
     if trail:
         parent, href, child = trail
-        if parent in ('Overzicht', 'Overview', 'Übersicht', lbl_overview):
+        if parent in ('Overzicht', 'Overview', 'Übersicht', 'Vue d’ensemble', lbl_overview):
             overview = href
-        elif parent in ('Onderzoeken', 'Investigations', 'Untersuchungen', 'Onderzocht', 'Investigated', 'Untersucht', lbl_inv):
+        elif parent in ('Onderzoeken', 'Investigations', 'Untersuchungen', 'Onderzocht', 'Investigated', 'Untersucht', 'Enquêtes', 'Messages analysés', lbl_inv):
             investigations = href
-        elif parent in ('Mailstroom', 'Mail Stream', 'E-Mail-Stream', lbl_stream):
+        elif parent in ('Mailstroom', 'Mail Stream', 'E-Mail-Stream', 'Flux de messages', 'Flux de courrier', lbl_stream):
             stream = href
         back_lbl = i18n.t('nav.back_to', parent=parent)
         crumb = (f'<p class="trail"><a href="{href}" aria-label="{escape(back_lbl)}">{escape(parent)}</a>'
@@ -1529,18 +1529,13 @@ def _receipt(d, context, *, confirm=None, token=None):
         if button and i18n.active_language() != 'nl':
             from .review_feedback import NO_MAIL_EFFECT
             nl_cat = i18n.catalog('nl')
-            no_mail_loc = (
-                'Diese E-Mail und vorhandene Markierungen bleiben unverändert. Keine Sperre, kein Junk-Verschieben und kein rspamd-Training.'
-                if i18n.active_language() == 'de'
-                else 'This email and existing flags remain unchanged. No sender block, no Junk move, and no rspamd training.'
-            )
             effect_txt = (
                 effect_txt
                 .replace(str(nl_cat.get('review.self_text', '')), i18n.t('review.self_text'))
                 .replace(str(nl_cat.get('review.spam_move', '')), i18n.t('review.spam_move'))
                 .replace(str(nl_cat.get('review.valid_effect', '')), i18n.t('review.valid_effect'))
                 .replace(str(nl_cat.get('review.restore_text', '')), i18n.t('review.restore_text'))
-                .replace(NO_MAIL_EFFECT, no_mail_loc)
+                .replace(NO_MAIL_EFFECT, i18n.t('review.no_mail_effect'))
             )
             effect_txt = localize_research_text(effect_txt)
         body = _render_decision_sections(d, is_receipt=True)
@@ -1908,10 +1903,16 @@ def _rule_floor_label(evidence, *, cleared=False):
         return ''
     from . import i18n
     first_fl = evidence.get('first_floor')
-    if first_fl and first_fl != fl:
+    if first_fl == fl:
+        first_fl = None
+    if not first_fl and cleared and str(fl).strip().lower() != 'safe':
+        first_fl, fl = fl, 'safe'
+    if i18n.active_language() == 'fr':
+        fl = i18n.lookup('VERDICT_META', fl, (fl, 'info'))[0]
+        if first_fl:
+            first_fl = i18n.lookup('VERDICT_META', first_fl, (first_fl, 'info'))[0]
+    if first_fl:
         return i18n.t('portal.measured.rule_floor_transition', first_fl=first_fl, fl=fl)
-    if cleared and str(fl).strip().lower() != 'safe':
-        return i18n.t('portal.measured.rule_floor_transition', first_fl=fl, fl='safe')
     return i18n.t('portal.measured.rule_floor', fl=fl)
 
 
@@ -1953,8 +1954,12 @@ def _investigator_reason(inv, lang):
     if inv.get('contract_outcome') == 'keep_human' and reason == 'no_deterministic_lowering_contract':
         code = inv.get('blocked_reason')
         if isinstance(code, str):
-            label = i18n.lookup('LOWERING_BLOCKERS', code, lang=lang)
-            if label:
+            label = (
+                i18n.lookup('LOWERING_BLOCKERS', code, lang=lang)
+                or i18n.lookup('DIAGNOSTICS_EXTRA_BLOCKERS', code, lang=lang)
+                or i18n.lookup('CONTRACT_REASONS', code, lang=lang)
+            )
+            if isinstance(label, str) and label:
                 return code, label
     return reason, _contract_reason_label(reason, lang=lang)
 
@@ -2133,7 +2138,7 @@ def _render_decision_sections(d, *, is_receipt=False):
         if mv or fl:
             bits = []
             if mv:
-                bits.append(i18n.t('portal.measured.ai_verdict', mv=mv))
+                bits.append(i18n.t('portal.measured.ai_verdict', mv=i18n.lookup('VERDICT_META', mv, (mv, 'info'))[0] if i18n.active_language() == 'fr' else mv))
             fl_lbl = _rule_floor_label(evidence)
             if fl_lbl:
                 bits.append(fl_lbl)
@@ -2351,7 +2356,7 @@ def _measured_summary(d, *, include_verdict=True, include_gate=True):
                 'warn' if (mv == 'review' or fl == 'review') else 'ok')
             bits = []
             if mv:
-                bits.append(i18n.t('portal.measured.ai_verdict', mv=mv))
+                bits.append(i18n.t('portal.measured.ai_verdict', mv=i18n.lookup('VERDICT_META', mv, (mv, 'info'))[0] if i18n.active_language() == 'fr' else mv))
             fl_lbl = _rule_floor_label(evidence)
             if fl_lbl:
                 bits.append(fl_lbl)

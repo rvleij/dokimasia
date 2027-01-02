@@ -110,20 +110,20 @@ def format_link_host_enrichment(entries, lang=None) -> list[str]:
         if status == 'ok' and term:
             if esp_tracker and esp_name:
                 t_lbl = (f'{esp_name}-tracker' if active == 'nl'
-                         else (f'{esp_name}-Tracker' if active == 'de' else f'{esp_name} tracker'))
+                         else (f'{esp_name}-Tracker' if active == 'de' else (f'traceur {esp_name}' if active == 'fr' else f'{esp_name} tracker')))
                 bits.append(f'{host} CNAME → {term} ({t_lbl})')
             elif esp_tracker:
-                t_lbl = 'ESP-tracker' if active in ('nl', 'de') else 'ESP tracker'
+                t_lbl = 'ESP-tracker' if active in ('nl', 'de') else ('traceur ESP' if active == 'fr' else 'ESP tracker')
                 bits.append(f'{host} CNAME → {term} ({t_lbl})')
             else:
                 bits.append(f'{host} CNAME → {term}')
         elif status == 'none':
             no_c = ('geen CNAME' if active == 'nl'
-                    else ('kein CNAME' if active == 'de' else 'no CNAME'))
+                    else ('kein CNAME' if active == 'de' else ('aucun CNAME' if active == 'fr' else 'no CNAME')))
             bits.append(f'{host} ({no_c})')
         else:
             unav = ('DNS-CNAME niet beschikbaar' if active == 'nl'
-                    else ('DNS-CNAME nicht verfügbar' if active == 'de' else 'DNS CNAME unavailable'))
+                    else ('DNS-CNAME nicht verfügbar' if active == 'de' else ('CNAME DNS indisponible' if active == 'fr' else 'DNS CNAME unavailable')))
             bits.append(f'{host} ({unav})')
         reply_dom = str(item.get('reply_to_domain') or '').strip()
         if item.get('matches_reply_to') and reply_dom:
@@ -131,6 +131,8 @@ def format_link_host_enrichment(entries, lang=None) -> list[str]:
                 bits.append(f'komt overeen met Reply-To-domein {reply_dom}')
             elif active == 'de':
                 bits.append(f'stimmt mit Reply-To-Domain {reply_dom} überein')
+            elif active == 'fr':
+                bits.append(f'correspond au domaine Reply-To {reply_dom}')
             else:
                 bits.append(f'matches Reply-To domain {reply_dom}')
         vt_summary = str(item.get('vt_summary') or '').strip()
@@ -142,11 +144,13 @@ def format_link_host_enrichment(entries, lang=None) -> list[str]:
                 bits.append(f'{prior_in} eerdere mails van afzender')
             elif active == 'de':
                 bits.append(f'{prior_in} frühere E-Mails dieses Absenders')
+            elif active == 'fr':
+                bits.append(f'{prior_in} messages antérieurs de cet expéditeur')
             else:
                 bits.append(f'{prior_in} prior messages from sender')
         prefix = (
             'DNS-info (alleen context): ' if active == 'nl'
-            else ('DNS-Info (nur Kontext): ' if active == 'de' else 'DNS info (context only): ')
+            else ('DNS-Info (nur Kontext): ' if active == 'de' else ('Informations DNS (contexte uniquement) : ' if active == 'fr' else 'DNS info (context only): '))
         )
         out.append(prefix + ' · '.join(bits))
     return out
@@ -208,6 +212,9 @@ def explain(evidence, model_verdict=None, category=None, model_reasons=''):
     elif lang == 'de':
         missing, yes_w, no_w, by_model = 'nicht erfasst', 'ja', 'nein', 'laut Modell'
         prefix, score_lbl, req_lbl, att_lbl = 'Risikoprüfung', 'rspamd-Score', 'Anfrage laut Modell', 'Anhang vorhanden'
+    elif lang == 'fr':
+        missing, yes_w, no_w, by_model = 'non enregistré', 'oui', 'non', 'selon le modèle'
+        prefix, score_lbl, req_lbl, att_lbl = 'Vérification des risques', 'score Rspamd', 'demande selon le modèle', 'pièce jointe présente'
     else:
         missing, yes_w, no_w, by_model = 'not recorded', 'yes', 'no', 'per model'
         prefix, score_lbl, req_lbl, att_lbl = 'Risk check', 'rspamd score', 'requested per model', 'attachment present'
@@ -231,6 +238,6 @@ def text_sections(evidence, model_verdict=None, category=None, *, context=True, 
     if risk:
         lines.append(risk)
     if context and observations:
-        ctx_lbl = 'Kontext' if i18n.active_language() == 'de' else 'Context'
+        ctx_lbl = {'de': 'Kontext', 'fr': 'Contexte'}.get(i18n.active_language(), 'Context')
         lines.append(f'{ctx_lbl}:\n' + '\n'.join(f'• {r}' for r in observations))
     return lines

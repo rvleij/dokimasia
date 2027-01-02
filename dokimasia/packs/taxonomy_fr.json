@@ -1,0 +1,174 @@
+{
+  "pack_version": 1,
+  "pack_type": "taxonomy",
+  "name": "taxonomy_fr",
+  "description": "French subject and domain intent rules and contact-kind hints.",
+  "intent_rules": [
+    {
+      "name": "payment-request-subject-fr",
+      "intent": "payment_request",
+      "stage": "subject",
+      "priority": 10,
+      "requires_attach": false,
+      "subject_wb": [
+        "demande de paiement",
+        "rappel de paiement",
+        "mise en demeure",
+        "relance de paiement"
+      ]
+    },
+    {
+      "name": "invoice-subject-fr",
+      "intent": "invoice",
+      "stage": "subject",
+      "priority": 20,
+      "requires_attach": true,
+      "subject_wb": [
+        "facture",
+        "facturation",
+        "quittance"
+      ]
+    },
+    {
+      "name": "delivery-subject-fr",
+      "intent": "order/delivery",
+      "stage": "subject",
+      "priority": 30,
+      "requires_attach": false,
+      "subject_wb": [
+        "suivi de colis",
+        "livraison de votre colis",
+        "confirmation de commande",
+        "avis de passage",
+        "colis en attente"
+      ]
+    },
+    {
+      "name": "appointment-subject-fr",
+      "intent": "appointment",
+      "stage": "subject",
+      "priority": 40,
+      "requires_attach": false,
+      "subject_wb": [
+        "rendez vous"
+      ]
+    },
+    {
+      "name": "insurance-subject-fr",
+      "intent": "insurance/policy",
+      "stage": "subject",
+      "priority": 50,
+      "requires_attach": false,
+      "subject_wb": [
+        "contrat d assurance",
+        "avis d échéance"
+      ]
+    },
+    {
+      "name": "government-subject-fr",
+      "intent": "government/tax",
+      "stage": "subject",
+      "priority": 60,
+      "requires_attach": false,
+      "subject_wb": [
+        "avis d imposition",
+        "déclaration de revenus",
+        "impôt sur le revenu"
+      ]
+    },
+    {
+      "name": "education-subject-fr",
+      "intent": "education",
+      "stage": "subject",
+      "priority": 70,
+      "requires_attach": false,
+      "subject_wb": [
+        "inscription scolaire",
+        "bulletin scolaire"
+      ]
+    },
+    {
+      "name": "work-subject-fr",
+      "intent": "work/recruiting",
+      "stage": "subject",
+      "priority": 80,
+      "requires_attach": false,
+      "subject_wb": [
+        "offre d emploi",
+        "candidature",
+        "entretien de recrutement"
+      ]
+    },
+    {
+      "name": "health-subject-fr",
+      "intent": "healthcare",
+      "stage": "subject",
+      "priority": 90,
+      "requires_attach": false,
+      "subject_wb": [
+        "résultats médicaux",
+        "remboursement de soins",
+        "carte vitale"
+      ]
+    },
+    {
+      "name": "newsletter-subject-fr",
+      "intent": "newsletter/marketing",
+      "stage": "subject",
+      "priority": 100,
+      "requires_attach": false,
+      "subject_wb": [
+        "lettre d information"
+      ]
+    },
+    {
+      "name": "government-domain-fr",
+      "intent": "government/tax",
+      "stage": "domain",
+      "priority": 100,
+      "domain_exact": [
+        "impots.gouv.fr",
+        "caf.fr",
+        "antai.gouv.fr",
+        "franceconnect.gouv.fr"
+      ]
+    },
+    {
+      "name": "health-domain-fr",
+      "intent": "healthcare",
+      "stage": "domain",
+      "priority": 100,
+      "domain_exact": [
+        "ameli.fr",
+        "doctolib.fr",
+        "assurance-maladie.fr"
+      ]
+    }
+  ],
+  "kind_domain_hints": {
+    "healthcare": {
+      "domain_exact": [
+        "ameli.fr",
+        "doctolib.fr",
+        "assurance-maladie.fr"
+      ]
+    },
+    "government": {
+      "domain_exact": [
+        "impots.gouv.fr",
+        "caf.fr",
+        "antai.gouv.fr",
+        "franceconnect.gouv.fr"
+      ]
+    },
+    "financial": {
+      "domain_exact": [
+        "credit-agricole.fr",
+        "creditmutuel.fr",
+        "labanquepostale.fr",
+        "lcl.fr",
+        "caisse-epargne.fr"
+      ]
+    }
+  }
+}

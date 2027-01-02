@@ -159,6 +159,8 @@ def render(kind, rows, count, *, explanation=True, include_warning=True, lang: s
                 heading = f'Dokimasia — {label}: AI-onderzoek — {verdict_loc}{extra}'
             elif active == 'de':
                 heading = f'Dokimasia — {label}: KI-Untersuchung — {verdict_loc}{extra}'
+            elif active == 'fr':
+                heading = f'Dokimasia — {label} : enquête IA — {verdict_loc}{extra}'
             else:
                 heading = f'Dokimasia — {label}: AI investigation — {verdict_loc}{extra}'
             return f"{heading}\n{reason}\n{i18n.t('notice.open_report', lang=active, link=link)}"
@@ -176,7 +178,12 @@ def render(kind, rows, count, *, explanation=True, include_warning=True, lang: s
             lines.extend(_mail_explanation(row))
     if kind == 'mail' and include_warning:
         lines.extend(dict.fromkeys(warning for r in rows if (warning := _payment_warning(r, lang=active))))
-    return '\n'.join([*lines, f'Open: {link}'])
+    return '\n'.join([*lines, _inbox_link(active, link)])
+
+
+def _inbox_link(active, link):
+    from . import i18n
+    return i18n.t('notice.open_short', lang=active, link=link) if active == 'fr' else f'Open: {link}'
 
 
 def render_night(rows, *, lang: str | None = None):
@@ -186,7 +193,8 @@ def render_night(rows, *, lang: str | None = None):
     link_url = _link()
     lines = [i18n.t('notice.night_header', lang=active, n=len(rows))]
     inbox = False
-    case_prefix = 'Case: ' if active == 'en' else ('Fall: ' if active == 'de' else 'Zaak: ')
+    inbox_link = _inbox_link(active, link_url)
+    case_prefix = {'en': 'Case: ', 'de': 'Fall: ', 'fr': 'Dossier : '}.get(active, 'Zaak: ')
     for row in rows:
         heading, detail, link = render(
             row['kind'], [row], 1, explanation=False, include_warning=False, lang=active
@@ -200,12 +208,12 @@ def render_night(rows, *, lang: str | None = None):
                 lines.extend(_mail_explanation(row))
         if row['kind'] == 'mail' and (warning := _payment_warning(row, lang=active)):
             lines.append(warning)
-        if link == 'Open: ' + link_url:
+        if link == inbox_link:
             inbox = True
         else:
             lines.append(link)
     if inbox:
-        lines.append('Open: ' + link_url)
+        lines.append(inbox_link)
     return '\n'.join(lines)
 
 

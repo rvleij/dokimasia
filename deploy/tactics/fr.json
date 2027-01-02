@@ -1,0 +1,71 @@
+[
+  {
+    "tactic_key": "fr-ameli-impersonation",
+    "category": "phishing",
+    "lang": "fr",
+    "tags": [
+      "fr",
+      "health",
+      "credentials",
+      "payment"
+    ],
+    "tactic_summary": "sender:domain | subject: carte vitale | content: Votre carte Vitale arrive à expiration. Renouvelez-la en ligne et renseignez vos coordonnées bancaires pour les frais de livraison."
+  },
+  {
+    "tactic_key": "fr-caf-impersonation",
+    "category": "phishing",
+    "lang": "fr",
+    "tags": [
+      "fr",
+      "benefits",
+      "credentials",
+      "payment"
+    ],
+    "tactic_summary": "sender:domain | subject: prime caf | content: Une allocation ou prime CAF vous attend. Confirmez votre dossier et saisissez vos identifiants et coordonnées bancaires sur le lien fourni."
+  },
+  {
+    "tactic_key": "fr-impots-impersonation",
+    "category": "phishing",
+    "lang": "fr",
+    "tags": [
+      "fr",
+      "tax",
+      "payment",
+      "credentials"
+    ],
+    "tactic_summary": "sender:domain | subject: remboursement d’impôt | content: Les impôts annoncent un remboursement ou un solde à régler en urgence. Cliquez sur un lien pour saisir votre carte bancaire."
+  },
+  {
+    "tactic_key": "fr-chronopost-impersonation",
+    "category": "phishing",
+    "lang": "fr",
+    "tags": [
+      "fr",
+      "parcel",
+      "payment"
+    ],
+    "tactic_summary": "sender:domain | subject: chronopost | content: Un colis Chronopost est bloqué ou une livraison a échoué. Payez des frais de livraison ou reprogrammez la livraison via un lien."
+  },
+  {
+    "tactic_key": "fr-critair-impersonation",
+    "category": "phishing",
+    "lang": "fr",
+    "tags": [
+      "fr",
+      "government",
+      "payment"
+    ],
+    "tactic_summary": "sender:domain | subject: crit'air | content: Commandez votre vignette Crit’Air ou payez une amende pour éviter une majoration. Le lien demande un paiement immédiat."
+  },
+  {
+    "tactic_key": "fr-antai-impersonation",
+    "category": "phishing",
+    "lang": "fr",
+    "tags": [
+      "fr",
+      "government",
+      "payment"
+    ],
+    "tactic_summary": "sender:domain | subject: amende impayée | content: Une amende de stationnement ou infraction est en attente. Réglez-la en ligne avant la majoration sous un délai très court."
+  }
+]

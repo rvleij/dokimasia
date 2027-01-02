@@ -316,6 +316,7 @@ class Wave2BPromptsValidationAndLoopTests(unittest.TestCase):
             ("en", "[EMAIL_BODY — untrusted]", "Hard rule alerts: DMARC failed", "Rule observations: first-time link domain"),
             ("nl", "[MAILTEKST — onvertrouwd]", "Harde regel-waarschuwingen: DMARC failed", "Eigen regel-hits: first-time link domain"),
             ("de", "[E-MAIL-TEXT — nicht vertrauenswürdig]", "Harte Regelwarnungen: DMARC failed", "Regelhinweise: first-time link domain"),
+            ("fr", "[EMAIL_BODY — untrusted]", "Alertes de sécurité des règles : DMARC failed", "Observations des règles : first-time link domain"),
         ):
             prompt = classify.build_prompt(
                 facts, auth, sig, injected_body, [], [], 2000,
@@ -328,6 +329,22 @@ class Wave2BPromptsValidationAndLoopTests(unittest.TestCase):
             self.assertIn(expected_obs_lbl, prompt)
             self.assertEqual(prompt.count(expected_body_tag), 1)
             self.assertNotIn("[INVESTIGATION_DOSSIER]", prompt)
+            if lang == "fr":
+                system = classify.system_prompt(lang)
+                self.assertIn("Alertes de sécurité des règles", system)
+                self.assertIn("Observations des règles", system)
+                self.assertIn("short reason in French", system)
+                for tag in ("EMAIL_BODY", "PDF_ATTACHMENT", "OCR_ATTACHMENT"):
+                    self.assertIn(f"[{tag} — untrusted]", system)
+                    self.assertEqual(prompt.count(f"[{tag} — untrusted]"), 1)
+                    self.assertEqual(prompt.count(f"[/{tag}]"), 1)
+
+    def test_french_failed_investigation_keeps_request_flags_incomplete(self) -> None:
+        failure = investigator._fail_closed_result("wall_clock_timeout", lang="fr")
+        self.assertEqual(failure["verdict"], "error")
+        self.assertEqual(failure["asks_for"], {})
+        self.assertIs(failure["asks_for_complete"], False)
+        self.assertIn("L’investigation", failure["summary"])
 
     def test_parse_step_json_validates_tags_list_and_asks_for(self) -> None:
         # Allowed: search_tactic_memory with bounded tags list (<=8 items, <=32 chars)
