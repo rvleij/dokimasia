@@ -128,6 +128,8 @@ _AUTOPAY_ACTION_QUERY_TOKENS: frozenset[str] = frozenset({
     "update_payment", "update-payment", "update_card", "update-card",
     "inloggen", "wachtwoord", "betalen", "annuleren", "terugbetaling",
     "anmelden", "passwort", "bezahlen", "stornieren",
+    "connexion", "connecter", "mot-de-passe", "mot_de_passe", "payer",
+    "paiement", "annuler", "remboursement", "contester", "resilier",
 })
 
 _AUTOPAY_ACTION_ANCHOR_TOKENS: tuple[str, ...] = (
@@ -136,6 +138,11 @@ _AUTOPAY_ACTION_ANCHOR_TOKENS: tuple[str, ...] = (
     "update payment", "update card", "inloggen", "wachtwoord", "nu betalen",
     "annuleren", "terugbetaling", "anmelden", "passwort", "jetzt bezahlen",
     "stornieren", "rückerstattung",
+    "se connecter", "connexion", "mot de passe", "payer maintenant",
+    "annuler", "remboursement", "contester", "résilier", "resilier",
+    "mettre à jour le paiement", "mettre a jour le paiement",
+    "mettre à jour la carte", "mettre a jour la carte",
+    "réinitialiser le mot de passe", "reinitialiser le mot de passe",
 )
 
 _HUMAN_ACCEPTED_REVIEW_CHOICES: frozenset[str] = frozenset({
@@ -595,16 +602,21 @@ def _path_has_autopay_action(decoded_path: str) -> bool:
         "update-payment", "update-card", "update_payment", "update_card",
         "inloggen", "wachtwoord", "betalen", "annuleren", "terugbetaling",
         "anmelden", "passwort", "bezahlen", "stornieren",
+        "connexion", "connecter", "mot-de-passe", "mot_de_passe", "payer",
+        "paiement", "annuler", "remboursement", "contester", "resilier",
     })
     strong_subtokens = frozenset({
         "login", "signin", "auth", "password", "reset", "dispute", "refund",
         "checkout", "oauth", "sso", "inloggen", "wachtwoord", "betalen",
         "annuleren", "terugbetaling", "anmelden", "passwort", "bezahlen",
         "stornieren",
+        "connexion", "connecter", "payer", "paiement", "annuler",
+        "remboursement", "contester", "resilier",
     })
     prefix_action = (
         "pay-", "pay_", "payment-", "payment_", "verify-", "verify_",
         "confirm-", "confirm_", "cancel-", "cancel_",
+        "payer-", "payer_", "annuler-", "annuler_",
     )
     for seg in segs:
         if seg in exact_action_segs or seg.startswith(prefix_action):
@@ -5768,7 +5780,7 @@ def build_investigator_system_prompt(
 def _investigator_language_instruction(lang: str | None = None) -> str:
     from . import i18n
     active = i18n.active_language(lang)
-    name = {"en": "English", "nl": "Dutch", "de": "German"}.get(active, "English")
+    name = {"en": "English", "nl": "Dutch", "de": "German", "fr": "French"}.get(active, "English")
     return f"Write `summary` and `reasoning` in concise {name}; keep JSON keys and `verdict` tokens in English.\n"
 
 
@@ -6282,7 +6294,9 @@ def _parse_step_json(text: str) -> dict[str, Any]:
     }
 
 
-def _fail_closed_result(reason: str) -> dict[str, Any]:
+def _fail_closed_result(reason: str, *, lang: str | None = None) -> dict[str, Any]:
+    from . import i18n
+
     return {
         "verdict": "error",
         "confidence": 0.0,
@@ -6294,7 +6308,7 @@ def _fail_closed_result(reason: str) -> dict[str, Any]:
         "brand_relationship_justified_explicit": False,
         "asks_for": {},
         "asks_for_complete": False,
-        "summary": f"Investigation failed closed ({reason}).",
+        "summary": i18n.t("investigator.failed_closed", lang=lang, reason=reason),
         "reasoning": [],
         "evidence_refs": [],
         "error": reason,
@@ -6970,7 +6984,7 @@ def run_investigation(
             error_reason = "wall_clock_timeout"
 
     if final_result is None:
-        final_result = _fail_closed_result(error_reason or "unknown")
+        final_result = _fail_closed_result(error_reason or "unknown", lang=lang)
 
     # Only this job's observations may be cited as audit evidence. The model
     # cannot mint contract:* or verified payment references.

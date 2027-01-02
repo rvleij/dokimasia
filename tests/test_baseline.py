@@ -43,7 +43,8 @@ class HarvestParityTest(unittest.TestCase):
     def test_subject_key_matches_the_harvest(self):
         from baseline_harvest import normalise_subject_key
         subjects = ("RE: RE: Factuur - 123", "Betaalverzoek factuur VS-2026-114",
-                    "счёт за ноябрь", "", "Ouderlinges 12  nov 2026")
+                    "счёт за ноябрь", "", "Ouderlinges 12  nov 2026",
+                    "TR: Rép: un deux trois quatre cinq six", "Réf: avis d’imposition")
         for s in subjects:
             self.assertEqual(B.normalise_subject_key(s), normalise_subject_key(s))
 

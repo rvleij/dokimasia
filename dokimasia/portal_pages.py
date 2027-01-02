@@ -2109,6 +2109,8 @@ def statistics(data: dict, labels, selected: str) -> str:
         count_fmt = f'{int(f.get("item_count") or 0):,}'
         if i18n.active_language() in ('nl', 'de'):
             count_fmt = count_fmt.replace(',', '.')
+        elif i18n.active_language() == 'fr':
+            count_fmt = count_fmt.replace(',', '\u202f')
         f_rows.append(
             f'<tr><td><strong>{escape(feed_lbl)}</strong></td>'
             f'<td>{badge}</td>'

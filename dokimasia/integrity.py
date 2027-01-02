@@ -33,16 +33,17 @@ DEFAULT_EXPECTED = os.environ.get(
 def modules(names):
     return ['dokimasia/'+n+'.py' for n in names.split()]
 
-BRAND_PACKS = ['dokimasia/brands/global.json', 'dokimasia/brands/nl.json', 'dokimasia/brands/de.json']
+BRAND_PACKS = ['dokimasia/brands/global.json', 'dokimasia/brands/nl.json', 'dokimasia/brands/de.json', 'dokimasia/brands/fr.json']
 DETECTION_PACKS = [
     'dokimasia/packs/saas_abuse_global.json',
     'dokimasia/packs/tactics_community.json',
     'dokimasia/packs/taxonomy_global.json',
     'dokimasia/packs/taxonomy_nl.json',
     'dokimasia/packs/taxonomy_de.json',
+    'dokimasia/packs/taxonomy_fr.json',
 ]
-I18N_MODULES = modules('i18n/__init__ i18n/en i18n/nl i18n/de i18n/localize')
-TACTIC_PACKS = ['deploy/tactics/global-en.json', 'deploy/tactics/nl.json']
+I18N_MODULES = modules('i18n/__init__ i18n/en i18n/nl i18n/de i18n/fr i18n/localize')
+TACTIC_PACKS = ['deploy/tactics/global-en.json', 'deploy/tactics/nl.json', 'deploy/tactics/fr.json']
 NOTIFY_MODULES = modules('notify/__init__ notify/base notify/matrix notify/ntfy notify/webhook notify/telegram notify/none')
 DAEMON = modules('__init__ instance runner service_env migrate backup_job legacy_backups decisions decision_access decision_gate decision_explanation actions attachment_text attachment_channel baseline bills brand_domains brand_candidates cards campaign_metadata detection_packs public_suffix card_intents card_effects classify llm_transport config escalation features feedback flag_investigation imap_client lane_source main policy scoped_ledger signals store taxonomy tier3_cards typed_feedback virustotal') + I18N_MODULES + ['dokimasia/schema.sql', 'dokimasia/public_suffix_list.dat', 'dokimasia/rdap_bootstrap_dns.json', *BRAND_PACKS, *DETECTION_PACKS]
 SCHEDULED = ['scripts/'+n for n in ('dokimasia-healthcheck-cron.py','dokimasia-deploy-watch.py','dokimasia-auto-update.py','baseline_update.py','baseline_relation_tick.py','backfill_conversation_profiles.py','tactic_learn_tick.py','public_intel_sync.py','weekly_calibration_report.py','dokimasia-digest.py','dokimasia-silence-check.py')]
@@ -83,9 +84,10 @@ VT_DEFERRED_QUEUE_MIGRATION = 'deploy/sql/033-vt-deferred-queue.sql'
 CONTEXT_FOLDERS_MIGRATION = 'deploy/sql/034-context-folders.sql'
 PUBLIC_INTEL_URL_HASH_MIGRATION = 'deploy/sql/035-public-intel-v2-url-hashes.sql'
 PORTAL_OVERVIEW_PERF_MIGRATION = 'deploy/sql/036-portal-overview-performance.sql'
+FRENCH_TACTICS_MIGRATION = 'deploy/sql/037-french-tactics.sql'
 REVIEW_V3_MIGRATION = BASELINE_MIGRATION
 PROFILE_MANUAL_MIGRATION = BASELINE_MIGRATION
-PROFILE_ASSETS = [BASELINE_MIGRATION, TAXONOMY_MIGRATION, MULTI_DOMAIN_MIGRATION, BEHAVIORAL_V2_MIGRATION, PORTAL_V2_MIGRATION, INBOX_CATCHUP_MIGRATION, ATTACHMENT_ANCHOR_MIGRATION, BLOCKED_REASON_MIGRATION, ANALYSIS_MIGRATION, LINKS_MIGRATION, SENT_WATCH_DISMISSALS_MIGRATION, OBSERVED_IBAN_LIFECYCLE_MIGRATION, ALIGNED_DKIM_ANCHOR_MIGRATION, RDAP_BIMI_MIGRATION, CONCURRENCY_INDEXES_MIGRATION, UNIFIED_OUTBOX_MIGRATION, WRITE_RECOVERY_ACK_MIGRATION, RUNTIME_DB_ROLES_MIGRATION, CONVERSATION_ORIGIN_MIGRATION, FOLDER_MOVE_PROVENANCE_MIGRATION, IBAN_OBSERVED_OUTCOME_MIGRATION, RUNTIME_DB_ROLES_DECISION_RLS_MIGRATION, RUNTIME_DB_ROLES_WORKER_GRANTS_MIGRATION, SIGNED_MAILBOX_RECOVERY_MIGRATION, LEAST_PRIVILEGE_GRANTS_MIGRATION, RELATION_BASELINE_MIGRATION, LIVE_RELATION_MIGRATION, MAILBOX_RLS_ISOLATION_MIGRATION, WORKER_RELATION_FEEDBACK_GRANTS_MIGRATION, MAILBOX_RECIPIENTS_MIGRATION, RELATION_COLLECTION_MIGRATION, QUARANTINE_MARK_QUEUE_MIGRATION, VT_DEFERRED_QUEUE_MIGRATION, CONTEXT_FOLDERS_MIGRATION, PUBLIC_INTEL_URL_HASH_MIGRATION, PORTAL_OVERVIEW_PERF_MIGRATION]
+PROFILE_ASSETS = [BASELINE_MIGRATION, TAXONOMY_MIGRATION, MULTI_DOMAIN_MIGRATION, BEHAVIORAL_V2_MIGRATION, PORTAL_V2_MIGRATION, INBOX_CATCHUP_MIGRATION, ATTACHMENT_ANCHOR_MIGRATION, BLOCKED_REASON_MIGRATION, ANALYSIS_MIGRATION, LINKS_MIGRATION, SENT_WATCH_DISMISSALS_MIGRATION, OBSERVED_IBAN_LIFECYCLE_MIGRATION, ALIGNED_DKIM_ANCHOR_MIGRATION, RDAP_BIMI_MIGRATION, CONCURRENCY_INDEXES_MIGRATION, UNIFIED_OUTBOX_MIGRATION, WRITE_RECOVERY_ACK_MIGRATION, RUNTIME_DB_ROLES_MIGRATION, CONVERSATION_ORIGIN_MIGRATION, FOLDER_MOVE_PROVENANCE_MIGRATION, IBAN_OBSERVED_OUTCOME_MIGRATION, RUNTIME_DB_ROLES_DECISION_RLS_MIGRATION, RUNTIME_DB_ROLES_WORKER_GRANTS_MIGRATION, SIGNED_MAILBOX_RECOVERY_MIGRATION, LEAST_PRIVILEGE_GRANTS_MIGRATION, RELATION_BASELINE_MIGRATION, LIVE_RELATION_MIGRATION, MAILBOX_RLS_ISOLATION_MIGRATION, WORKER_RELATION_FEEDBACK_GRANTS_MIGRATION, MAILBOX_RECIPIENTS_MIGRATION, RELATION_COLLECTION_MIGRATION, QUARANTINE_MARK_QUEUE_MIGRATION, VT_DEFERRED_QUEUE_MIGRATION, CONTEXT_FOLDERS_MIGRATION, PUBLIC_INTEL_URL_HASH_MIGRATION, PORTAL_OVERVIEW_PERF_MIGRATION, FRENCH_TACTICS_MIGRATION]
 DAEMON += modules('telemetry analysis_schema fp_domains investigation_evidence round_handoff decision_trace trace_schema intake_trace review_trace signal_trace pipeline_metrics review_metrics review_feedback profile_observation profile_learning profile_actions profile_behavior tactic_memory rdap clawback public_intel tone conversation imap_context backfill passive_intel investigator investigator_worker web_verify a2a_client sent_watch catchup worker_jobs') + PROFILE_ASSETS + RELATION_CODE + ['scripts/' + n + '.py' for n in ('baseline_update', 'baseline_harvest', 'rebuild_derived', 'backfill_conversation_profiles')]
 PORTAL_ASSETS = ['dokimasia/decision-confirm.js', *PROFILE_ASSETS] + modules('attachment_channel telemetry analysis_schema fp_domains investigation_evidence decision_trace trace_schema intake_trace review_trace signal_trace pipeline_metrics review_metrics diagnostics decision_history diagnostics_pages profile_actions profile_observation portal_read portal_pages portal_assets cluster_status admin_snapshots integrity') + RELATION_CODE
 PLUMBING = sorted(set(DAEMON + NOTIFY_MODULES + modules('ops auto_update admin_controller admin_snapshots compose_isolation egress_proxy decision_notices lane_source matrix_send silence cards card_server decision_access decisions decision_csrf decision_pages decision_read tier3_cards typed_feedback watchdog healthcheck integrity release_auth deployed relation_worker') + PORTAL_ASSETS + SCHEDULED + ['deploy/public-tactics.json', *TACTIC_PACKS] + ['scripts/'+n+'.py' for n in ('baseline_harvest','rebuild_derived')]))

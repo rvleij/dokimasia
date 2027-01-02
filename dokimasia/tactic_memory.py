@@ -258,7 +258,7 @@ def upsert_public_tactic(conn, *, tactic_key: str, category: str, lang: str,
     if not tkey:
         raise ValueError("tactic_key required")
     cat = (category or "scam").strip().lower()
-    if lang not in ("nl", "en"):
+    if lang not in ("nl", "en", "de", "fr"):
         raise ValueError(f"invalid lang: {lang!r}")
     clean = sanitize_tactic_text(tactic_summary)
     if len(clean) < 10:

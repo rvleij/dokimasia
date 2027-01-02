@@ -404,7 +404,7 @@ class DetectionPacksCfg:
     custom_saas_file: str = ""
     tactic_packs: tuple[str, ...] = ("tactics_community",)
     custom_tactic_file: str = ""
-    taxonomy_packs: tuple[str, ...] = ("taxonomy_global", "taxonomy_nl", "taxonomy_de")
+    taxonomy_packs: tuple[str, ...] = ("taxonomy_global", "taxonomy_nl", "taxonomy_de", "taxonomy_fr")
     custom_taxonomy_file: str = ""
 
 
@@ -682,7 +682,7 @@ def _detection_packs(raw: object) -> DetectionPacksCfg:
     tactic_raw = raw.get("tactic_packs", ("tactics_community",))
     if isinstance(tactic_raw, (str, bytes)) or not isinstance(tactic_raw, (list, tuple)) or not all(isinstance(x, str) for x in tactic_raw):
         raise ValueError("[detection_packs].tactic_packs must be a list of strings")
-    taxonomy_raw = raw.get("taxonomy_packs", ("taxonomy_global", "taxonomy_nl", "taxonomy_de"))
+    taxonomy_raw = raw.get("taxonomy_packs", ("taxonomy_global", "taxonomy_nl", "taxonomy_de", "taxonomy_fr"))
     if isinstance(taxonomy_raw, (str, bytes)) or not isinstance(taxonomy_raw, (list, tuple)) or not all(isinstance(x, str) for x in taxonomy_raw):
         raise ValueError("[detection_packs].taxonomy_packs must be a list of strings")
     custom_saas = raw.get("custom_saas_file", "")

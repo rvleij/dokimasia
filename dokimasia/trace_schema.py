@@ -12,7 +12,10 @@ REASONS = intake_trace.REASONS | review_trace.REASONS | signal_trace.REASONS
 PURPOSES = frozenset({'initial', 'alternative', 'post_model', 'recheck', 'feedback'})
 # Each entry identifies a publicly shipped combination of SaaS/tactic content,
 # independent of pack file format. Keep older entries for historical readers.
-PUBLIC_PACKS = frozenset({'e8245405ac57888e', 'e9d4f656c9d4ec16', '3f9ad1f24398e750'})
+PUBLIC_PACKS = frozenset({
+    'e8245405ac57888e', 'e9d4f656c9d4ec16', '3f9ad1f24398e750',
+    '02e8db2eb9d3de1a', 'f52ef5520b3b1dd5',
+})
 PUBLIC_MODELS = frozenset({
     'gpt-4o-mini-2024-07-18', 'gpt-4o-2024-08-06', 'gpt-4o-2024-11-20',
     'gpt-4.1-2025-04-14', 'gpt-4.1-mini-2025-04-14', 'gpt-4.1-nano-2025-04-14',

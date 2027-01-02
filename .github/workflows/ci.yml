@@ -178,11 +178,11 @@ jobs:
           if [ "$CACHE_HIT" = "true" ]; then
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
               bubblewrap libpq5 libzbar0 \
-              tesseract-ocr tesseract-ocr-eng tesseract-ocr-nld tesseract-ocr-deu
+              tesseract-ocr tesseract-ocr-eng tesseract-ocr-nld tesseract-ocr-deu tesseract-ocr-fra
           else
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
               bubblewrap gcc libpq-dev libzbar0 python3-dev python3-pip \
-              tesseract-ocr tesseract-ocr-eng tesseract-ocr-nld tesseract-ocr-deu
+              tesseract-ocr tesseract-ocr-eng tesseract-ocr-nld tesseract-ocr-deu tesseract-ocr-fra
             /usr/bin/python3 -m pip install --no-input --no-cache-dir --user --break-system-packages \
               --no-deps --require-hashes --no-binary psycopg2 -r requirements/runtime.txt
             /usr/bin/python3 -m pip install --no-input --no-cache-dir --user --break-system-packages \

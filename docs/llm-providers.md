@@ -10,7 +10,7 @@ Configure both tiers in `config/mailboxes/<label>.toml`:
 
 | Workload | Config / Env | Traffic Share | Ideal Model Class |
 |---|---|---|---|
-| **Fast Intake Triage** | `[llm]` | ~100% of non-skipped mail | Fast, low-cost non-reasoning chat model (`< 2s`, strict JSON, reliable `en`/`nl`/`de`) |
+| **Fast Intake Triage** | `[llm]` | ~100% of non-skipped mail | Fast, low-cost non-reasoning chat model (`< 2s`, strict JSON, reliable `en`/`nl`/`de`/`fr`) |
 | **Deep Investigation** | `[investigator_llm]` *(unset fields inherit `[llm]`)* | ~5–15% uncertain / pivot slice | Reasoning or frontier model (up to 8–10 steps across **11 read-only tools**) |
 | **Semantic Tactic Memory** *(optional)* | `DOKIMASIA_RELATION_LIVE_KEY` / `DEEPINFRA_API_KEY` | Cold/flagged/drifting mail | `BAAI/bge-m3` embeddings (`1024`-d, 1.5s fail-open) |
 | **Batch Intent Labeling** *(optional, `ops`)* | `DOKIMASIA_RELATION_LABEL_*` | Unmatched headers only (4/hr, 48/day) | Fast JSON model (default: `deepseek-v4-flash`) |
@@ -26,7 +26,7 @@ Configure both tiers in `config/mailboxes/<label>.toml`:
 | **100% local / zero egress** | Local Ollama / vLLM 8B–14B (`qwen3:14b`) | Local 24B–32B+ *(or omit)* |
 | **Single gateway key** | Fast flash model on OpenRouter or LiteLLM | Distinct frontier model on OpenRouter or LiteLLM |
 
-> **Tip:** Use a **different model family** for `[investigator_llm]` than `[llm]` to avoid correlated blind spots on prompt injections, impersonation, and Dutch/German phrasing.
+> **Tip:** Use a **different model family** for `[investigator_llm]` than `[llm]` to avoid correlated blind spots on prompt injections, impersonation, and Dutch, German, and French phrasing.
 
 ---
 
@@ -165,7 +165,7 @@ temperature = 0.0
 3. **Use `max_tokens = 0` and `temperature = "omit"` in `[investigator_llm]`:** Hidden thinking tokens count toward `max_tokens` and can truncate JSON (`finish_reason = "length"` / `stop_reason = "max_tokens"`). Start `reasoning_effort` at `"medium"` or `"high"` (`"max"`/`"xhigh"` can time out or fail on some proxies). On Anthropic endpoints, `reasoning_effort` (`"low"`..`"max"`, `"minimal"` -> `"low"`) enables `thinking: {"type": "adaptive"}` + `output_config.effort` and automatically omits `temperature`; `"none"` sends `thinking: {"type": "disabled"}`.
 4. **Cross-family diversity & low hallucination matter most:** The Investigator runs a sequential one-JSON-object-per-turn loop and can clear soft warnings in the portal — pick low-hallucination models over pure coding-benchmark rank.
 5. **Per-mailbox Stage-2 concurrency (`[investigator_llm].concurrency`):** Defaults to **`1`** read-only Investigator thread per mailbox (so a 3-mailbox deployment naturally runs up to 3 Stage-2 investigations in parallel across mailboxes). Operators with higher upstream inference session limits can raise `concurrency` up to `4` per mailbox; all IMAP mutations remain single-writer through `investigator_outbox`.
-6. **Prompt caching & local sizing:** Providers with prefix caching (OpenAI automatic caching and Anthropic ephemeral system-prompt caching built into Dokimasia) cut input cost significantly. For local models, **8B–14B (Q4_K_M+)** is the practical floor for `[llm]` (especially for `nl`/`de` accuracy), and **24B–32B+** for `[investigator_llm]`. Test new models in `mode = "dark"` for 24–48 hours first.
+6. **Prompt caching & local sizing:** Providers with prefix caching (OpenAI automatic caching and Anthropic ephemeral system-prompt caching built into Dokimasia) cut input cost significantly. For local models, **8B–14B (Q4_K_M+)** is the practical floor for `[llm]` (especially for `nl`/`de`/`fr` accuracy), and **24B–32B+** for `[investigator_llm]`. Test new models in `mode = "dark"` for 24–48 hours first.
 7. **Why not classification-only models?** They cannot output structured explanations, claimed orgs, or parsed invoice fields, nor drive multi-step tool calls.
 
 ---

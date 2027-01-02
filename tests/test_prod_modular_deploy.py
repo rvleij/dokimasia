@@ -88,6 +88,16 @@ class ConfigBrandPackInheritanceTests(unittest.TestCase):
         self.assertEqual(cfg.brands.domains["CustomCorp"], ("customcorp.example",))
         self.assertIn("Microsoft", cfg.brands.domains)
 
+    def test_french_pack_loads_alongside_global_and_custom_brands(self):
+        self.inst.write_text(MINIMAL_INSTANCE_TOML.replace('packs = ["global"]', 'packs = ["global", "fr"]'), encoding="utf-8")
+        mb = self.dir / "alpha-pg.toml"
+        mb.write_text('[imap]\nhost = "imap.example.test"\nmailbox = "alpha@example.test"\npassword_env = "TEST_IMAP_PW"\n', encoding="utf-8")
+        with patch.dict(os.environ, {instmod.INSTANCE_CONFIG_ENV: str(self.inst), "TEST_IMAP_PW": "pw"}, clear=False):
+            cfg = cfgmod.load_config(mb)
+        self.assertIn("ameli.fr", cfg.brands.domains["Ameli"])
+        self.assertIn("customcorp.example", cfg.brands.domains["CustomCorp"])
+        self.assertIn("microsoft.com", cfg.brands.domains["Microsoft"])
+
     def test_load_config_preserves_explicit_mailbox_brands(self):
         mb = self.dir / "alpha-pg.toml"
         mb.write_text(

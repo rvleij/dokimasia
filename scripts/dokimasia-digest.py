@@ -64,17 +64,18 @@ def main(argv=None) -> int:
         pending_iban = _pending_iban_receipts(store)
         if not rows and not bills and not pending_iban:
             return 0
-        from dokimasia import i18n
+        from dokimasia import i18n, ops
         lang = i18n.active_language()
         out = [i18n.t("digest.header", lang=lang, n=len(rows))]
         allowed = {'safe', 'review', 'suspicious', 'phishing'}
-        other_key = {'en': 'other', 'de': 'sonstige'}.get(lang, 'overig')
         counts: dict[str, int] = {}
         for row in rows:
-            verdict = row['verdict'] if row['verdict'] in allowed else other_key
+            verdict = row['verdict'] if row['verdict'] in allowed else 'overig'
             counts[verdict] = counts.get(verdict, 0) + 1
         if counts:
-            out.append(" · ".join(f"{k}: {v}" for k, v in sorted(counts.items())))
+            separator = " : " if lang == "fr" else ": "
+            labels = sorted((ops.summary_verdict_label(k, lang), v) for k, v in counts.items())
+            out.append(" · ".join(f"{label}{separator}{count}" for label, count in labels))
         if bills:
             out.append(i18n.t("digest.bills", lang=lang, n=len(bills)))
         if pending_iban:
@@ -85,7 +86,7 @@ def main(argv=None) -> int:
         else:
             portal_link = ""
         if portal_link:
-            out.append(f"Open: {portal_link}")
+            out.append(ops.summary_portal_line(portal_link, lang))
         print("\n".join(out))
         return 0
     finally:

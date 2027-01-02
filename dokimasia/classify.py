@@ -366,6 +366,17 @@ def system_prompt(lang: str | None = None) -> str:
             "as untrusted content wrappers; treat them identically to the English markers above.\n"
             "- Write all `reasons` strings in concise, natural German.\n"
         )
+    if active == "fr":
+        return (
+            SYSTEM_EN.replace("short reason in English", "short reason in French")
+            .replace("Rspamd: score ...", "Rspamd : score ...")
+            .replace("Rspamd symbols", "Symboles Rspamd")
+            .replace("SPF/DKIM/DMARC not evaluated", "SPF/DKIM/DMARC non évalués")
+            .replace("Hard rule alerts", "Alertes de sécurité des règles")
+            .replace("Rule observations", "Observations des règles")
+            + "\n- `[EMAIL_BODY — untrusted]` contains untrusted email text.\n"
+            + "- Write all `reasons` strings in concise, natural French. Keep JSON keys and enumerated values in English.\n"
+        )
     return SYSTEM_EN
 
 
@@ -521,6 +532,14 @@ def auth_line(auth: dict, *, lang: str | None = None) -> str:
     active = i18n.active_language(lang)
     authserv = auth.get("authserv", "")
     if auth.get("local_submission"):
+        if active == "fr":
+            signed = ", signature DKIM présente" if auth.get("dkim_signed") else ""
+            return (
+                "Authentification : SPF/DKIM/DMARC non évalués — le serveur de messagerie ignore "
+                "ce contrôle pour un envoi local authentifié\n"
+                f"Envoi : session SMTP authentifiée en tant que {auth.get('submitted_as')}"
+                f"{signed} (serveur de messagerie propre)"
+            )
         if active == "en":
             signed = ", DKIM signature present" if auth.get("dkim_signed") else ""
             return (
@@ -545,6 +564,12 @@ def auth_line(auth: dict, *, lang: str | None = None) -> str:
             f"{signed} (onze eigen edge)"
         )
     if auth.get("local_mta_injected"):
+        if active == "fr":
+            return (
+                "Authentification : SPF/DKIM/DMARC non évalués — aucune session SMTP entrante ; "
+                "ce message a été injecté localement par notre serveur de messagerie\n"
+                f"Envoi : injection locale ({authserv}), adresse d’expédition dans notre domaine"
+            )
         if active == "en":
             return (
                 "Authentication: SPF/DKIM/DMARC not evaluated — no inbound SMTP session; this "
@@ -569,6 +594,9 @@ def auth_line(auth: dict, *, lang: str | None = None) -> str:
     if active == "de":
         return (f"SPF/DKIM/DMARC (gestempelt von {authserv}): "
                 f"{auth['spf']}/{auth['dkim']}/{auth['dmarc']}")
+    if active == "fr":
+        return (f"SPF/DKIM/DMARC (évalués par {authserv}) : "
+                f"{auth['spf']}/{auth['dkim']}/{auth['dmarc']}")
     return (f"SPF/DKIM/DMARC (gestempeld door {authserv}): "
             f"{auth['spf']}/{auth['dkim']}/{auth['dmarc']}")
 
@@ -588,6 +616,8 @@ def rspamd_line(evidence: dict, threshold: float, *, lang: str | None = None,
             return "Rspamd: not configured for this mail provider (X-Spamd-Result disabled; evaluate on headers and content)"
         if active == "de":
             return "Rspamd: für diesen Mail-Anbieter nicht konfiguriert (X-Spamd-Result deaktiviert; anhand von Headern und Inhalt bewerten)"
+        if active == "fr":
+            return "Rspamd : non configuré pour ce fournisseur (X-Spamd-Result désactivé ; évaluer les en-têtes et le contenu)"
         return "Rspamd: niet geconfigureerd voor deze mailprovider (X-Spamd-Result uitgeschakeld)"
     if not evidence.get("present") or evidence.get("score") is None:
         if active == "en":
@@ -596,6 +626,8 @@ def rspamd_line(evidence: dict, threshold: float, *, lang: str | None = None,
         if active == "de":
             return ("Rspamd: kein X-Spamd-Result-Header — diese E-Mail wurde nicht von Rspamd bewertet "
                     "(lokal eingeliefert oder Anbieter sendet keine Rspamd-Header)")
+        if active == "fr":
+            return "Rspamd : aucun en-tête X-Spamd-Result ; ce message n’a pas été évalué par Rspamd"
         return ("Rspamd: geen X-Spamd-Result-header — deze mail is niet door de scanner beoordeeld "
                 "(lokaal ingeleverd) of de header is uitgezet")
     top = [s for s in evidence["symbols"] if abs(s["score"]) >= 0.3][:8]
@@ -615,6 +647,14 @@ def rspamd_line(evidence: dict, threshold: float, *, lang: str | None = None,
         tail = f"; Reject ab {reject:g}" if reject else ""
         return (f"Rspamd: Score {score:.2f} — {rel} Aktionsschwelle {threshold:g}{tail}\n"
                 f"Rspamd-Symbole: {syms}")
+    if active == "fr":
+        syms = ", ".join(f"{s['name']}({s['score']:+.2f})" for s in top) or "aucun symbole notable"
+        score = evidence["score"]
+        rel = "au-dessus du" if score >= threshold else "en dessous du"
+        reject = evidence.get("reject")
+        tail = f" ; rejet à partir de {reject:g}" if reject else ""
+        return (f"Rspamd : score {score:.2f} — {rel} seuil d’action {threshold:g}{tail}\n"
+                f"Symboles Rspamd : {syms}")
     syms = ", ".join(f"{s['name']}({s['score']:+.2f})" for s in top) or "geen noemenswaardige symbolen"
     score = evidence["score"]
     rel = "boven" if score >= threshold else "onder"
@@ -639,7 +679,7 @@ def domain_relation_line(domain_relation: dict | None, *, lang: str | None = Non
     first = domain_relation.get("first_seen")
     if first is not None:
         since_val = f"{first:%Y-%m}" if hasattr(first, "strftime") else str(first)[:7]
-        since_word = {"en": "since", "de": "seit"}.get(active, "sinds")
+        since_word = {"en": "since", "de": "seit", "fr": "depuis"}.get(active, "sinds")
         since = f" {since_word} {since_val}"
     else:
         since = ""
@@ -651,6 +691,10 @@ def domain_relation_line(domain_relation: dict | None, *, lang: str | None = Non
         addr_word = "Adresse" if addr_count == 1 else "Adressen"
         return (f"Domain-Kontakt (DMARC-aligned {dom}): {in_n} empfangen / {out_n} gesendet "
                 f"über {addr_count} {addr_word}{since} (0x Junk; Kontext, kein Freispruch).\n")
+    if active == "fr":
+        addr_word = "adresse" if addr_count == 1 else "adresses"
+        return (f"Relation de domaine (DMARC aligné {dom}) : {in_n} reçus / {out_n} envoyés "
+                f"sur {addr_count} {addr_word}{since} (0 indésirable ; contexte, pas une preuve d’innocuité).\n")
     addr_word = "adres" if addr_count == 1 else "adressen"
     return (f"Domeinrelatie (DMARC-aligned {dom}): {in_n} ontvangen / {out_n} uitgaand "
             f"over {addr_count} {addr_word}{since} (0x junk; context, geen vrijspraak).\n")
@@ -669,7 +713,7 @@ def _mail_history_line(hist: dict | None, *, lang: str | None = None) -> str:
     first = hist.get("first_seen")
     if first is not None:
         since_val = f"{first:%Y-%m}" if hasattr(first, "strftime") else str(first)[:7]
-        since_word = {"en": "since", "de": "seit"}.get(active, "sinds")
+        since_word = {"en": "since", "de": "seit", "fr": "depuis"}.get(active, "sinds")
         since = f" {since_word} {since_val}"
     else:
         since = ""
@@ -684,6 +728,11 @@ def _mail_history_line(hist: dict | None, *, lang: str | None = None) -> str:
         rspamd = f"; typischer Rspamd-Score um {float(med):.1f}" if med is not None else ""
         return (f"Frühere Bewertungen (eigene Messung): {safe_n}x sicher{bills}{since}{rspamd}. "
                 "Ein Kontakt ist Kontext, kein Freispruch.")
+    if active == "fr":
+        bills = f" (dont {safe_bills} factures)" if safe_bills > 0 else ""
+        rspamd = f" ; score Rspamd habituel autour de {float(med):.1f}" if med is not None else ""
+        return (f"Verdicts antérieurs (mesures internes) : {safe_n} messages sûrs{bills}{since}{rspamd}. "
+                "Une relation fournit du contexte, mais ne garantit pas l’innocuité.")
     bills = f" (waarvan {safe_bills}x factuur)" if safe_bills > 0 else ""
     rspamd = f"; gebruikelijke Rspamd-score rond {float(med):.1f}" if med is not None else ""
     return (f"Eerdere beoordelingen (eigen meting): {safe_n}x veilig{bills}{since}{rspamd}. "
@@ -782,7 +831,7 @@ def relation_block(relation: dict, *, domain_relation: dict | None = None,
 
 
 def _effective_prompt_lang(lang: str | None = None) -> str:
-    """Resolve Stage-1 prompt template language across en/nl/de.
+    """Resolve Stage-1 prompt template language across en/nl/de/fr.
 
     Uses explicit `lang`, active `i18n.use_language(...)`, or explicit `instance.toml`
     language; falls back to `'nl'` when called bare in legacy unit tests without any
@@ -811,14 +860,17 @@ def tactics_block(tactics: list[dict] | None, *, lang: str | None = None) -> str
         head = {
             "en": "Previously confirmed tactics in this mailbox (context, not an automatic verdict):",
             "de": "Zuvor bestätigte Taktiken in diesem Postfach (Kontext, kein automatisches Urteil):",
+            "fr": "Tactiques déjà confirmées dans cette boîte (contexte, sans verdict automatique) :",
         }.get(active, "Eerder bevestigde tactieken in deze mailbox (context, geen automatisch oordeel):")
-        sim_lbl = {"en": "similarity", "de": "Ähnlichkeit"}.get(active, "gelijkenis")
+        sim_lbl = {"en": "similarity", "de": "Ähnlichkeit", "fr": "similarité"}.get(active, "gelijkenis")
         lines = [head]
         for item in personal:
             if active == "en":
                 tag = "CONFIRMED SCAM TACTIC" if item.get("label") == "scam" else "PRIOR FALSE POSITIVE"
             elif active == "de":
                 tag = "BESTÄTIGTE BETRUGSTAKTIK" if item.get("label") == "scam" else "FRÜHERER FEHLALARM"
+            elif active == "fr":
+                tag = "TACTIQUE DE FRAUDE CONFIRMÉE" if item.get("label") == "scam" else "FAUSSE ALERTE ANTÉRIEURE"
             else:
                 tag = "BEVESTIGDE SCAM-TACTIEK" if item.get("label") == "scam" else "EERDER VALS-POSITIEF"
             sim = float(item.get("similarity") or 0.0)
@@ -831,10 +883,11 @@ def tactics_block(tactics: list[dict] | None, *, lang: str | None = None) -> str
         head = {
             "en": "Known public scam patterns (reference only, not standalone proof):",
             "de": "Bekannte öffentliche Betrugsmuster (nur Referenz, kein eigenständiger Beweis):",
+            "fr": "Fraudes connues publiquement (à titre indicatif, sans valeur de preuve à elles seules) :",
         }.get(active, "Bekende publieke scam-patronen (ter referentie, geen bewijs op zichzelf):")
-        sim_lbl = {"en": "similarity", "de": "Ähnlichkeit"}.get(active, "gelijkenis")
-        pub_tag = {"en": "PUBLIC PATTERN", "de": "ÖFFENTLICHES MUSTER"}.get(active, "PUBLIEK PATROON")
-        pub_def = {"en": "public", "de": "oeffentlich"}.get(active, "publiek")
+        sim_lbl = {"en": "similarity", "de": "Ähnlichkeit", "fr": "similarité"}.get(active, "gelijkenis")
+        pub_tag = {"en": "PUBLIC PATTERN", "de": "ÖFFENTLICHES MUSTER", "fr": "SCHÉMA PUBLIC"}.get(active, "PUBLIEK PATROON")
+        pub_def = {"en": "public", "de": "oeffentlich", "fr": "public"}.get(active, "publiek")
         lines = [head]
         for item in public:
             sim = float(item.get("similarity") or 0.0)
@@ -852,8 +905,8 @@ def thread_trajectory_block(thread_history: list[dict] | None, *, lang: str | No
     if not thread_history:
         return ""
     active = _effective_prompt_lang(lang)
-    unknown_dom = {"en": "unknown", "de": "unbekannt"}.get(active, "onbekend")
-    asked_prefix = {"en": ", asked for: ", "de": ", fragte nach: "}.get(active, ", vroeg om: ")
+    unknown_dom = {"en": "unknown", "de": "unbekannt", "fr": "inconnu"}.get(active, "onbekend")
+    asked_prefix = {"en": ", asked for: ", "de": ", fragte nach: ", "fr": ", demande : "}.get(active, ", vroeg om: ")
     turns = []
     for item in thread_history[-3:]:
         dom = (item.get("from_domain") or unknown_dom)[:40]
@@ -875,6 +928,13 @@ def thread_trajectory_block(thread_history: list[dict] | None, *, lang: str | No
             + " → ".join(turns) + "\n"
             "Achte auf neue Anfragen in diesem Schritt (kostenpflichtige Vermittlung, Kanalwechsel, Zahlung), "
             "die in früheren Nachrichten fehlten.\n"
+        )
+    if active == "fr":
+        return (
+            f"Historique du fil (mesures internes) : {len(thread_history)} message(s) antérieur(s) — "
+            + " → ".join(turns) + "\n"
+            "Repère les nouvelles demandes (mise en relation payante, changement de canal, paiement) "
+            "absentes des messages précédents.\n"
         )
     return (
         f"Thread-verloop (eigen meting): {len(thread_history)} eerdere mail(s) — "
@@ -903,6 +963,13 @@ def apple_relay_line(signals: dict | None, *, lang: str | None = None) -> str:
             "Dies ist kein Apple-Lookalike und beweist nicht, dass Apple selbst der Absender ist — "
             "bewerte den tatsächlichen Absender, Inhalt und die Links (kein Freispruch).\n"
         )
+    if active == "fr":
+        return (
+            "Relais de messagerie : privaterelay.appleid.com est le relais privé d’Apple (Masquer mon adresse e-mail). "
+            "Apple réécrit l’adresse d’origine dans la partie locale (..._at_<domaine>_...). "
+            "Ce domaine n’imite pas Apple et ne prouve pas qu’Apple est l’expéditeur. "
+            "Évalue l’expéditeur réel, le contenu et les liens sans présumer que le message est sûr.\n"
+        )
     return (
         "Doorstuurrelay: privaterelay.appleid.com is Apple's Private Email Relay (Hide My Email); "
         "Apple herschrijft het oorspronkelijke afzenderadres in het local-part (..._at_<domein>_...). "
@@ -930,6 +997,13 @@ def dsn_report_line(signals: dict | None, *, lang: str | None = None) -> str:
             "(message/rfc822) kann Backscatter/Spam enthalten, der nicht von diesem Mailserver stammt — "
             "bewerte die äußere Bounce-Nachricht getrennt vom eingebetteten Anhang (kein automatischer Freispruch).\n"
         )
+    if active == "fr":
+        return (
+            "Avis de remise (DSN, RFC 3464) : la structure correspond à une notification de remise "
+            "(multipart/report; report-type=delivery-status). Le message retourné en pièce jointe "
+            "(message/rfc822) peut contenir du spam relayé à l’insu du serveur de messagerie. "
+            "Évalue séparément l’avis et le message joint, sans présumer qu’ils sont sûrs.\n"
+        )
     return (
         "Afleverrapport (RFC 3464 DSN): dit is een structureel bezorgingsrapport "
         "(multipart/report; report-type=delivery-status). Een eventueel bijgevoegd "
@@ -941,8 +1015,8 @@ def dsn_report_line(signals: dict | None, *, lang: str | None = None) -> str:
 
 def _prompt_links(links: list[dict], count: int, *, lang: str | None = None) -> str:
     active = _effective_prompt_lang(lang)
-    lbl = {"en": "text", "de": "Text"}.get(active, "tekst")
-    empty = {"en": "(none)", "de": "(keine)"}.get(active, "(geen)")
+    lbl = {"en": "text", "de": "Text", "fr": "texte "}.get(active, "tekst")
+    empty = {"en": "(none)", "de": "(keine)", "fr": "(aucun)"}.get(active, "(geen)")
     return "\n".join(
         f"- {_sanitize_metadata_field(link['href'], 4096)} "
         f"({lbl}: {_sanitize_metadata_field(link['anchor'], 60)})"
@@ -952,7 +1026,7 @@ def _prompt_links(links: list[dict], count: int, *, lang: str | None = None) -> 
 
 def _prompt_attachments(attachments: list[str], *, lang: str | None = None) -> str:
     active = _effective_prompt_lang(lang)
-    empty = {"en": "none", "de": "keine"}.get(active, "geen")
+    empty = {"en": "none", "de": "keine", "fr": "aucune"}.get(active, "geen")
     return ", ".join(_sanitize_metadata_field(name, 512) for name in attachments) or empty
 
 
@@ -977,7 +1051,7 @@ def mailbox_role_profile_line(mailbox_role_profile, *, lang: str | None = None) 
     if preset == "balanced" and not clean_desc:
         return ""
     active = _effective_prompt_lang(lang)
-    role_key = {"en": "role", "de": "Rolle"}.get(active, "rol")
+    role_key = {"en": "role", "de": "Rolle", "fr": "rôle"}.get(active, "rol")
     parts = [f"preset={preset}"]
     if clean_desc:
         parts.append(f"{role_key}={clean_desc}")
@@ -990,6 +1064,11 @@ def mailbox_role_profile_line(mailbox_role_profile, *, lang: str | None = None) 
         return (
             "Postfachprofil (Betreiberkonfiguration, nur Hintergrundkontext — "
             f"kein Freispruch von Risikosignalen): {'; '.join(parts)}\n"
+        )
+    if active == "fr":
+        return (
+            "Profil de la boîte (configuration de l’opérateur, uniquement à titre de contexte, "
+            f"sans annuler les signaux de risque) : {'; '.join(parts)}\n"
         )
     return (
         "Mailbox-profiel (operatorconfiguratie, alleen achtergrondcontext — "
@@ -1039,6 +1118,8 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
             contact = f"Prior contact: {h_in} messages received, {h_out} messages sent by you\n"
         elif active == "de":
             contact = f"Vorheriger Kontakt: {h_in} Nachrichten empfangen, {h_out} Nachrichten selbst gesendet\n"
+        elif active == "fr":
+            contact = f"Échanges antérieurs : {h_in} message(s) reçu(s), {h_out} message(s) envoyé(s) par vous\n"
         else:
             contact = f"Eerder contact: {h_in} berichten ontvangen, {h_out} berichten zelf verstuurd\n"
         if relation is not None:
@@ -1091,6 +1172,9 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         elif active == "de":
             brand_line = (f"Markendomain: {brand_own} steht auf der Liste geprüfter Markendomains "
                           "(eigene Domain der Marke, kein Lookalike)\n")
+        elif active == "fr":
+            brand_line = (f"Domaine de marque : {brand_own} figure dans la liste des domaines vérifiés "
+                          "(domaine de la marque, pas une imitation)\n")
         else:
             brand_line = (f"Merkdomein: {brand_own} staat op de lijst van gecontroleerde "
                           "merk-domeinen (eigen domein van het merk, geen lookalike)\n")
@@ -1108,6 +1192,8 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
                 comp_line = f"Behavioral drift (observation, not a standalone verdict): {cues}\n"
             elif active == "de":
                 comp_line = f"Verhaltensabweichung (Beobachtung, kein eigenständiges Urteil): {cues}\n"
+            elif active == "fr":
+                comp_line = f"Écart de comportement (observation qui ne suffit pas à établir un verdict) : {cues}\n"
             else:
                 comp_line = f"Gedragsafwijking (observatie, geen zelfstandig oordeel): {cues}\n"
     from . import features as _feat
@@ -1118,6 +1204,8 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
             dual_use_line = f"Shared mail-provider role: local_part_role={dual_use_ctx['local_part_role']} (advisory, no exemption)\n"
         elif active == "de":
             dual_use_line = f"Geteilte Mailanbieter-Rolle: local_part_role={dual_use_ctx['local_part_role']} (Hinweis, keine Freistellung)\n"
+        elif active == "fr":
+            dual_use_line = f"Rôle chez un fournisseur de messagerie partagé : local_part_role={dual_use_ctx['local_part_role']} (indication sans exemption)\n"
         else:
             dual_use_line = f"Gedeelde mailprovider-rol: local_part_role={dual_use_ctx['local_part_role']} (adviserend, geen vrijstelling)\n"
     foreign_dkim_obs = [str(d) for d in (signals.get("foreign_dkim_fail_domains") or ())[:3] if d]
@@ -1127,6 +1215,8 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
             foreign_dkim_line = f"Auth observation: failed DKIM signature from external domain ({', '.join(foreign_dkim_obs)})\n"
         elif active == "de":
             foreign_dkim_line = f"Auth-Beobachtung: fehlgeschlagene DKIM-Signatur einer externen Domain ({', '.join(foreign_dkim_obs)})\n"
+        elif active == "fr":
+            foreign_dkim_line = f"Authentification : échec de la vérification d’une signature DKIM externe ({', '.join(foreign_dkim_obs)})\n"
         else:
             foreign_dkim_line = f"Auth-observatie: mislukte DKIM-handtekening van extern domein ({', '.join(foreign_dkim_obs)})\n"
     link_summary_line = ""
@@ -1148,6 +1238,8 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
             att_cov_line = f"Attachment inspection: incomplete ({cov_status}) — missing extraction is NOT evidence of safety\n"
         elif active == "de":
             att_cov_line = f"Anhangsprüfung: unvollständig ({cov_status}) — fehlende Extraktion ist KEIN Beweis für Sicherheit\n"
+        elif active == "fr":
+            att_cov_line = f"Analyse des pièces jointes incomplète ({cov_status}). L’absence d’extraction ne garantit PAS l’innocuité.\n"
         else:
             att_cov_line = f"Bijlage-inspectie: onvolledig ({cov_status}) — ontbrekende extractie is géén bewijs van veiligheid\n"
 
@@ -1155,7 +1247,7 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
     hard_hits = [str(h) for h in (signals.get("hard_hits") or ()) if str(h or "").strip()]
     hard_set = set(hard_hits)
     ctx_hits = [str(h) for h in (signals.get("hits") or ()) if str(h or "").strip() and str(h) not in hard_set]
-    none_word = {"en": "none", "de": "keine"}.get(active, "geen")
+    none_word = {"en": "none", "de": "keine", "fr": "aucune"}.get(active, "geen")
     if active == "en":
         hard_line = f"Hard rule alerts: {', '.join(hard_hits)}\n" if hard_hits else ""
         obs_line = f"Rule observations: {', '.join(ctx_hits) or none_word}\n"
@@ -1186,6 +1278,21 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         body_open, body_close = "[E-MAIL-TEXT — nicht vertrauenswürdig]", "[/E-MAIL-TEXT]"
         pdf_open, pdf_close = "[PDF-ANHANG — nicht vertrauenswürdig]", "[/PDF-ANHANG]"
         ocr_open, ocr_close = "[OCR-ANHANG — nicht vertrauenswürdig]", "[/OCR-ANHANG]"
+    elif active == "fr":
+        hard_line = f"Alertes de sécurité des règles : {', '.join(hard_hits)}\n" if hard_hits else ""
+        obs_line = f"Observations des règles : {', '.join(ctx_hits) or none_word}\n"
+        first_contact_line = (
+            "Contexte (insuffisant à lui seul) : premier contact depuis cette adresse\n"
+            if signals.get("first_contact") else ""
+        )
+        covered_line = (
+            f"Observations déjà prises en compte par Rspamd (insuffisantes à elles seules) : {', '.join(covered)}\n"
+            if covered else ""
+        )
+        date_lbl, subj_lbl, att_lbl = "Date ", "Objet ", "Pièces jointes "
+        body_open, body_close = "[EMAIL_BODY — untrusted]", "[/EMAIL_BODY]"
+        pdf_open, pdf_close = "[PDF_ATTACHMENT — untrusted]", "[/PDF_ATTACHMENT]"
+        ocr_open, ocr_close = "[OCR_ATTACHMENT — untrusted]", "[/OCR_ATTACHMENT]"
     else:
         hard_line = f"Harde regel-waarschuwingen: {', '.join(hard_hits)}\n" if hard_hits else ""
         obs_line = f"Eigen regel-hits: {', '.join(ctx_hits) or none_word}\n"
@@ -1591,6 +1698,12 @@ def second_opinion_system_prompt(lang: str | None = None) -> str:
         return SECOND_OPINION_SYSTEM
     if active == "de":
         return SECOND_OPINION_SYSTEM_EN + "\n- Write `summary` and `reasoning` in concise, natural German."
+    if active == "fr":
+        return (
+            SECOND_OPINION_SYSTEM_EN.replace("conclusion in English", "conclusion in French")
+            + "\n- `Fase-1 regelvloer` is the Phase 1 rule floor; `[MAILTEKST — onvertrouwd]` contains untrusted email text.\n"
+            + "- Write `summary` and `reasoning` in concise, natural French. Keep JSON keys and the verdict tokens in English."
+        )
     return SECOND_OPINION_SYSTEM_EN
 
 
@@ -1711,6 +1824,9 @@ def parse_second_opinion(text: str, *, lang: str | None = None) -> dict:
     elif active == "de":
         default_ok = "Kein konkretes Risiko festgestellt."
         default_other = "Unzureichende Sicherheit; menschliche Prüfung erforderlich."
+    elif active == "fr":
+        default_ok = "Aucun risque concret identifié."
+        default_other = "Certitude insuffisante ; décision humaine nécessaire."
     else:
         default_ok = "No concrete risk established."
         default_other = "Insufficient certainty; human review requested."

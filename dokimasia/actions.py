@@ -147,6 +147,10 @@ FORBIDDEN_FOLDER_SEGMENTS = frozenset({
     "gelöschte objekte",
     "geloeschte objekte",
     "corbeille",
+    "éléments supprimés",
+    "elements supprimes",
+    "messages supprimés",
+    "messages supprimes",
     "cestino",
     "papelera",
     "junk",
@@ -154,6 +158,7 @@ FORBIDDEN_FOLDER_SEGMENTS = frozenset({
     "junk e-mail",
     "junk-e-mail",
     "spam",
+    "spams",
     "spamverdacht",
     "ongewenst",
     "ongewenste email",
@@ -161,6 +166,11 @@ FORBIDDEN_FOLDER_SEGMENTS = frozenset({
     "unerwünscht",
     "unerwuenscht",
     "werbung",
+    "indésirables",
+    "indesirables",
+    "courrier indésirable",
+    "courrier indesirable",
+    "pourriel",
     "bin",
 })
 
@@ -178,6 +188,10 @@ TRASH_FOLDER_SEGMENTS = frozenset({
     "gelöschte objekte",
     "geloeschte objekte",
     "corbeille",
+    "éléments supprimés",
+    "elements supprimes",
+    "messages supprimés",
+    "messages supprimes",
     "cestino",
     "papelera",
     "bin",
@@ -196,7 +210,11 @@ SENT_FOLDER_SEGMENTS = frozenset({
     "gesendete objekte",
     "gesendete elemente",
     "envoyés",
+    "envoyes",
     "messages envoyés",
+    "messages envoyes",
+    "éléments envoyés",
+    "elements envoyes",
     "enviados",
     "posta inviata",
 })
@@ -208,6 +226,7 @@ DRAFT_FOLDER_SEGMENTS = frozenset({
     "concepten",
     "entwürfe",
     "entwuerfe",
+    "brouillon",
     "brouillons",
     "borradores",
     "bozze",
@@ -1057,15 +1076,20 @@ def alert_text(*, decision, facts: dict, verdict, done: dict, folder: str,
     colour_lbl = i18n.lookup("ALERT_COLOURS", decision.colour, "-", lang=active)
     level = decision.level or ORDER.get(verdict.verdict, 0)
     model_level = ORDER.get(verdict.verdict, 0)
+    model_label = verdict.verdict or "review"
+    if active == "fr":
+        model_label = i18n.lookup("VERDICT_META", model_label, (model_label, "info"), lang=active)[0]
     if level > model_level:
         label = LEVEL_NL.get(level) or verdict.verdict or "review"
+        if active == "fr":
+            label = i18n.lookup("VERDICT_META", label, (label, "info"), lang=active)[0]
         model_part = i18n.t(
             "alert.model_said", lang=active,
-            verdict=verdict.verdict, conf=f"{verdict.confidence:.0%}", category=verdict.category,
+            verdict=model_label if active == "fr" else verdict.verdict, conf=f"{verdict.confidence:.0%}", category=verdict.category,
         )
         headline = f"{icon} **{label.upper()}** — {model_part}"
     else:
-        headline = (f"{icon} **{(verdict.verdict or 'review').upper()}** "
+        headline = (f"{icon} **{model_label.upper()}** "
                     f"({verdict.confidence:.0%}) — {verdict.category}")
     if done.get("gmail_labelled") and not done.get("flagged") and not done.get("moved") and (
         done.get("in_place") or done.get("mode") != "move"

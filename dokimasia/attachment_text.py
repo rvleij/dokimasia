@@ -80,7 +80,7 @@ MIN_QR_IMAGE_BYTES = 512
 MAX_INLINE_DATA_IMAGES = 4
 MAX_INLINE_DATA_CANDIDATES = 16
 MAX_HTML_DATA_SCAN_BYTES = 10 * 1024 * 1024
-_ALLOWED_OCR_LANGS = frozenset(('eng', 'nld', 'deu'))
+_ALLOWED_OCR_LANGS = frozenset(('eng', 'nld', 'deu', 'fra'))
 DATA_IMAGE_TYPES = {
     'image/png': 'png',
     'image/jpeg': 'jpeg',

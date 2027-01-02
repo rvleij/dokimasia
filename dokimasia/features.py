@@ -18,11 +18,16 @@ from email.utils import getaddresses, parsedate_to_datetime
 from html.parser import HTMLParser
 from urllib.parse import unquote, urlparse, urlsplit
 
+FRENCH_FREEMAIL = frozenset({
+    "orange.fr", "wanadoo.fr", "free.fr", "laposte.net", "sfr.fr", "neuf.fr",
+    "bbox.fr", "numericable.fr", "aliceadsl.fr", "voila.fr", "libertysurf.fr",
+    "outlook.fr", "live.fr", "hotmail.fr", "yahoo.fr",
+})
+
 FREEMAIL = {"gmail.com", "googlemail.com", "hotmail.com", "outlook.com", "live.com", "yahoo.com",
             "icloud.com", "me.com", "proton.me", "protonmail.com", "gmx.de", "web.de",
             "ziggo.nl", "kpnmail.nl", "home.nl", "telenet.be", "mail.ru", "yandex.com",
-            "t-online.de", "online.de", "freenet.de", "arcor.de", "bluewin.ch",
-            "orange.fr", "laposte.net"}
+            "t-online.de", "online.de", "freenet.de", "arcor.de", "bluewin.ch"} | FRENCH_FREEMAIL
 
 # Multi-tenant / shared sender domains where thousands of unrelated senders or services share
 # one sender domain. Domain-level relation aggregation is strictly forbidden for these domains
@@ -33,7 +38,7 @@ SHARED_SENDER_DOMAINS = frozenset({
     "sendgrid.net", "amazonses.com", "mailchimp.com", "mandrillapp.com",
     "mailgun.org", "postmarkapp.com", "sparkpostmail.com",
     "exactonline.nl", "mollie.com", "stripe.com",
-    "google.com", "google.nl", "google.de", "google.co.uk",
+    "google.com", "google.nl", "google.de", "google.fr", "google.co.uk",
     "microsoft.com", "mail.microsoft", "outlook.com", "icloud.com",
     "onmicrosoft.com", "onmicrosoft.de", "appspotmail.com",
     "shopifyemail.com", "hubspotemail.net", "zendesk.com", "freshdesk.com",
@@ -51,14 +56,14 @@ SHARED_MAILBOX_DOMAINS = frozenset({
     "mailbox.org", "posteo.de", "posteo.net", "migadu.com",
     "tuta.com", "tuta.io", "tutanota.com", "tutanota.de",
     "pm.me", "hey.com", "gmx.com", "gmx.net", "aol.com",
-    "yahoo.co.uk", "yahoo.nl", "yahoo.de", "yahoo.fr",
-    "hotmail.nl", "hotmail.co.uk", "hotmail.de", "hotmail.fr",
+    "yahoo.co.uk", "yahoo.nl", "yahoo.de",
+    "hotmail.nl", "hotmail.co.uk", "hotmail.de",
     "live.nl", "live.co.uk", "outlook.nl", "outlook.de",
     "xs4all.nl", "planet.nl", "hetnet.nl", "casema.nl", "chello.nl", "upcmail.nl",
 })
 
 
-FREEMAIL_REPLY_DOMAINS = frozenset({'gmail.com', 'hotmail.com', 'outlook.com', 'yahoo.com'})
+FREEMAIL_REPLY_DOMAINS = frozenset({'gmail.com', 'hotmail.com', 'outlook.com', 'yahoo.com'}) | FRENCH_FREEMAIL
 
 _SERVICE_ROLE_LOCALS = frozenset({
     "noreply", "no-reply", "donotreply", "do-not-reply", "info", "support", "service",
@@ -68,6 +73,8 @@ _SERVICE_ROLE_LOCALS = frozenset({
     "contact", "kontakt", "postmaster", "mailer-daemon", "team", "orders",
     "bestellung", "bestellingen", "account", "accounts", "kundenportal",
     "servicecenter", "webmaster",
+    "facturation", "facture", "factures", "serviceclient", "nepasrepondre",
+    "ne-pas-repondre", "abonnement", "commandes",
 })
 _PERSONAL_SEP_RE = re.compile(r"^[a-z]{2,20}(?:[._-][a-z]{2,20})+$")
 _PERSONAL_INIT_RE = re.compile(r"^[a-z]\.[a-z]{2,20}$")
@@ -150,6 +157,8 @@ def dual_use_sender_context(from_addr: str) -> dict | None:
         "billing", "factuur", "facturen", "rechnung", "rechnungen", "invoice",
         "invoices", "newsletter", "notifications", "security", "helpdesk",
         "postmaster", "webmaster", "kundenportal", "servicecenter",
+        "facturation", "facture", "factures", "serviceclient", "nepasrepondre",
+        "abonnement", "commandes",
     )):
         role = "service_role"
     elif (
@@ -1373,7 +1382,7 @@ def reply_line(in_n: int, out_n: int, relation: dict | None) -> str:
 RISKY_EXT = {".html", ".htm", ".js", ".mjs", ".iso", ".img", ".hta", ".scr", ".lnk",
              ".vbs", ".exe", ".jar"}
 
-MULTI_SUFFIX = {"co.uk", "org.uk", "com.au", "co.nz", "co.za", "com.br", "co.jp"}
+MULTI_SUFFIX = {"co.uk", "org.uk", "com.au", "co.nz", "co.za", "com.br", "co.jp", "gouv.fr"}
 
 
 # Hard ceilings on local work. No extra IMAP round trip or cloud request.
@@ -1521,8 +1530,12 @@ def _normalize_brand_text(text: str) -> str:
     """Strip zero-width chars, fold visual homoglyphs and accents for brand token matching."""
     cleaned = _ZERO_WIDTH_RE.sub("", str(text or "")).replace("\u00ad", "")
     nfkc = unicodedata.normalize("NFKC", cleaned)
-    folded = nfkc.translate(_HOMOGLYPH_FOLD_MAP).casefold()
-    return unicodedata.normalize("NFKD", folded)
+    return _fold_brand_accents(nfkc.translate(_HOMOGLYPH_FOLD_MAP))
+
+
+def _fold_brand_accents(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text.casefold())
+    return "".join(c for c in decomposed if not unicodedata.combining(c))
 
 
 def _words(text: str) -> list[str]:
@@ -1570,7 +1583,9 @@ _SHORT_ACRONYM_CONTEXT_CUES: frozenset[str] = frozenset({
     "overheid", "studiefinanciering", "reizen", "reisen", "travel",
     "pay", "payment", "betaling", "zahlung", "billing", "factuur", "rechnung", "invoice",
     "alert", "melding", "warnung", "update", "confirm", "bevestiging", "bestatigung",
-    "ecommerce", "express", "group", "direct", "diba", "nl", "de",
+    "banque", "carte", "securite", "compte", "connexion", "colis", "livraison",
+    "paiement", "facture", "alerte", "confirmation",
+    "ecommerce", "express", "group", "direct", "diba", "nl", "de", "fr",
 })
 
 _BRAND_RAW_SPAN_RE = re.compile(
@@ -1582,7 +1597,8 @@ _HONORIFIC_DOT_SPACE_RE = re.compile(r"^\.\s+")
 
 def _raw_tokens_for_brand_match(text: str) -> list[tuple[str, str, bool, bool, str]]:
     """Return `(folded_word, raw_token, had_zero_width, had_homoglyph, trailing_chars)` tuples."""
-    raw_in = str(text or "")
+    # Compose decomposed accents before finding spans so they never split a word.
+    raw_in = unicodedata.normalize("NFC", str(text or ""))
     zw_stripped_segments: list[tuple[str, str, bool, bool, str]] = []
     # Match word-like spans allowing internal zero-width/soft-hyphen chars so `I\u200bNG` stays one token.
     for m in _BRAND_RAW_SPAN_RE.finditer(raw_in):
@@ -1594,7 +1610,7 @@ def _raw_tokens_for_brand_match(text: str) -> list[tuple[str, str, bool, bool, s
         nfkc = unicodedata.normalize("NFKC", clean)
         translated = nfkc.translate(_HOMOGLYPH_FOLD_MAP)
         had_homoglyph = translated != nfkc
-        folded_text = unicodedata.normalize("NFKD", translated.casefold())
+        folded_text = _fold_brand_accents(translated)
         trailing = raw_in[m.end():m.end() + 4]
         for w in _WORD_RE.findall(folded_text):
             zw_stripped_segments.append((w, nfkc, had_zw, had_homoglyph, trailing))
@@ -3144,8 +3160,8 @@ def payment_body_parts(msg: EmailMessage, max_chars: int = PAYMENT_BODY_SCAN_CHA
 
 
 _MSGID = re.compile(r"<[^<>\s@]+@[^<>\s]+>")
-_REPLY_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd|aw|antw|sv)\s*(?:\[\d+\])?\s*:\s*)+", re.I)
-_REPLY_ONLY_PREFIX = re.compile(r"^\s*(?:re|aw|antw|sv)\s*(?:\[\d+\])?\s*:", re.I)
+_REPLY_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd|aw|antw|sv|tr|rép|réf)\s*(?:\[\d+\])?\s*:\s*)+", re.I)
+_REPLY_ONLY_PREFIX = re.compile(r"^\s*(?:re|aw|antw|sv|rép|réf)\s*(?:\[\d+\])?\s*:", re.I)
 
 
 def thread_refs(msg: EmailMessage, limit: int = 10) -> list[str]:
@@ -3375,15 +3391,19 @@ _FOOTER_PATH_TOKENS = (
     "/unsubscribe", "/opt-out", "/optout", "/preferences",
     "/manage-preferences", "/email-preferences", "/privacy",
     "/terms", "/impressum", "/datenschutz",
+    "/desabonnement", "/desinscription", "/confidentialite", "/mentions-legales",
 )
 _FOOTER_ANCHOR_TOKENS = (
     "unsubscribe", "afmelden", "abmelden", "uitschrijven",
     "opt out", "opt-out", "privacy", "preferences",
+    "désinscrire", "désabonner", "désabonnement", "désinscription",
+    "mentions légales", "confidentialité",
 )
 _SENSITIVE_PATH_TOKENS = (
     "/login", "/signin", "/sign-in", "/verify", "/confirm", "/reset",
     "/password", "/account", "/billing", "/invoice", "/payment",
     "/pay", "/update", "/secure", "/oauth", "/sso",
+    "/connexion", "/compte", "/facture", "/paiement", "/securite",
 )
 
 
@@ -3405,7 +3425,12 @@ def _strip_quoted_plain_lines(text: str) -> str:
         stripped = line.strip()
         if stripped.startswith(">"):
             continue
-        if re.match(r"^-{2,}\s*(original message|oorspronkelijk bericht|urspr[üu]ngliche nachricht)\s*-{2,}$", stripped, re.I):
+        if re.match(
+            r"^-{2,}\s*(original message|oorspronkelijk bericht|urspr[üu]ngliche nachricht|"
+            r"message d['’]origine|message transf[ée]r[ée])\s*-{2,}$",
+            stripped,
+            re.I,
+        ):
             break
         kept.append(line)
     return "\n".join(kept)
@@ -4644,8 +4669,9 @@ def _style_hides_element(attrs_dict: dict[str, str], parent_bg_non_white: bool) 
 _PREHEADER_SENSITIVE_RE = re.compile(
     r"(?:https?://|www\.|@|"
     r"\b(?:password|passcode|credential|wachtwoord|passwort|kennwort|log[ -]?in|sign[ -]?in|"
-    r"inlog|anmeld|verif|otp|2fa|mfa|iban|bank|wire|invoice|factuur|rechnung|betaal|betalen|"
-    r"whatsapp|telegram|signal|urgent|dringend|spoed)\b)",
+    r"inlog|anmeld|verif|vérif|otp|2fa|mfa|iban|bank|banque|bancaire|wire|virement|"
+    r"invoice|factuur|rechnung|facture|betaal|betalen|paiement|connexion|identifiant|"
+    r"mot\s+de\s+passe|whatsapp|telegram|signal|urgent|dringend|spoed)\b)",
     re.I,
 )
 
@@ -5109,11 +5135,24 @@ _CALLBACK_LURE_PHRASES: tuple[str, ...] = (
     "um diese abbuchung zu stornieren",
     "unberechtigte abbuchung",
     "abo kündigen",
+    # French
+    "appelez pour annuler",
+    "appelez-nous immédiatement",
+    "renouvellement automatique",
+    "prélevé automatiquement",
+    "annuler dans les 24 heures",
+    "contester ce prélèvement",
+    "service de remboursement",
+    "pour obtenir un remboursement",
+    "prélèvement non autorisé",
+    "résilier votre abonnement",
+    "demande de remboursement",
+    "service facturation",
 )
 
 _CALLBACK_ACTION_RE = re.compile(
     r"\b(?:call|dial|phone|reach\s+us|contact\s+support|helpline|hotline|"
-    r"bel|bellen|telefonisch|rufen\s+sie|anrufen)\b",
+    r"bel|bellen|telefonisch|rufen\s+sie|anrufen|appelez|appeler|contactez|téléphonez|téléphoner)\b",
     re.I,
 )
 
@@ -5194,7 +5233,10 @@ _FLOOD_SECURITY_RE = re.compile(
     r"new\s+device\s+login|beveiligingswaarschuwing|wachtwoord\s+resetten|"
     r"verificatiecode|verdachte\s+aanmelding|nieuwe\s+inlogpoging|overboeking|"
     r"sicherheitswarnung|passwort\s+zurücksetzen|bestätigungscode|"
-    r"ungewöhnliche\s+anmeldung|überweisung)\b",
+    r"ungewöhnliche\s+anmeldung|überweisung|code\s+de\s+vérification|"
+    r"alerte\s+de\s+sécurité|connexion\s+suspecte|nouvelle\s+connexion|"
+    r"réinitialisation\s+du\s+mot\s+de\s+passe|virement\s+bancaire|"
+    r"confirmation\s+de\s+paiement|authentification\s+à\s+deux\s+facteurs)\b",
     re.I,
 )
 
@@ -5224,7 +5266,7 @@ def is_security_or_financial_alert(
             dom in set(reg.protected_domains)
         )
         if is_brand_sender and re.search(
-            r"\b(?:alert|security|login|password|code|iban|payment|transfer|rekening|betaling|sicherheit|zahlung)\b",
+            r"\b(?:alert|security|login|password|code|iban|payment|transfer|rekening|betaling|sicherheit|zahlung|sécurité|connexion|paiement|virement)\b",
             hay,
             re.I,
         ):

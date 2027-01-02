@@ -1267,7 +1267,7 @@ STRINGS = {
     "FEED_LABELS": {
         "disposable_email": "Wegwerf-Domains (disposable-email-domains)",
         "openphish_host": "Aktive OpenPhish-Phishing-Hosts",
-        "public_tactics": "Kuratierte EN/NL-Angriffsmuster",
+        "public_tactics": "Kuratierte EN/NL/FR-Angriffsmuster",
     },
     "portal.measured.none": "Keine zusätzlichen Risikomerkmale erfasst",
     "portal.measured.standard": "Ohne Auffälligkeiten durchgelaufen",
@@ -1537,7 +1537,7 @@ STRINGS = {
     "portal.learning.col.folder": "Ordner",
     "portal.learning.col.processed": "Verarbeitet / übersprungen",
     "portal.learning.col.window": "Zeitraum",
-    "portal.learning.packs_summary": "Community-Erkennungspakete ({saas} SaaS-Domains · {rules} EN/NL-Taktikregeln)",
+    "portal.learning.packs_summary": "Community-Erkennungspakete ({saas} SaaS-Domains · {rules} EN/NL/FR-Taktikregeln)",
     "portal.learning.packs_saas_heading": "Missbrauchte SaaS-Domains nach Kategorie",
     "portal.learning.packs_rules_heading": "Deklarative Taktikregeln",
     "review.anchor.label": "Dies ist eine legitime E-Mail — und IBAN {iban} als Zahlungsanker speichern",
@@ -1625,7 +1625,7 @@ STRINGS = {
     "portal.stats.maturity_empty": "Noch keine Konversations-Identitätsprofile.",
     "portal.stats.col.tier": "Reifestufe",
     "portal.stats.packs_row_saas": "Community-SaaS-Missbrauchspaket (lokales JSON)",
-    "portal.stats.packs_row_tactics": "Community-EN/NL-Taktikregeln (lokales JSON)",
+    "portal.stats.packs_row_tactics": "Community-EN/NL/FR-Taktikregeln (lokales JSON)",
     "portal.stats.pack_loaded": "Geladen",
     "portal.stats.signal_heading": "Signalpräzision auf geprüften Karten (30 Tage)",
     "portal.stats.signal_heading_short": "Signalpräzision (30 Tage)",
@@ -1857,6 +1857,7 @@ STRINGS = {
     "digest.iban_receipts": "IBAN-Verifikationen: {n}",
 
     # Weekly calibration summary (privacy-safe aggregate only)
+    "investigator.failed_closed": "Die Untersuchung konnte nicht sicher abgeschlossen werden ({reason}).",
     "weekly.header": "📊 **Dokimasia Wochenbericht — Woche {week}**",
     "weekly.verdicts": "Übersicht (7T): {total} E-Mails",
     "weekly.decisions": "Entscheidungen (7T): {total} geprüft ({scam} bestätigter Betrug · {fp} Fehlalarm)",
@@ -1951,6 +1952,10 @@ STRINGS = {
         "review_self": "Nichts tun, ich kümmere mich selbst darum",
     },
     "review.remember_suffix": " — dieses Muster merken",
+    "review.no_mail_effect": "Diese E-Mail und vorhandene Markierungen bleiben unverändert. Keine Sperre, kein Junk-Verschieben und kein rspamd-Training.",
+    "review.no_mail_effect_short": "Keine Postfachänderung und kein Spam-Training.",
+    "review.replace_sender_label": "Dies ersetzt das aktuelle Absenderlabel für dieses Postfach.",
+    "review.learn_after_execution": "Nach erfolgreicher Ausführung speichert Dokimasia dieses exakte Muster.",
     "review.valid_effect": "Dokimasia speichert Ihr Urteil „legitim“, stellt die E-Mail aus der Quarantäne in den Posteingang wieder her und entfernt Dokimasias eigene Markierung (manuelle Markierungen bleiben unberührt).",
     "review.spam_move": (
         "Dokimasia speichert Ihr Spam-Urteil und reiht das Verschieben in Junk ein. "

@@ -39,7 +39,7 @@ from .features import is_multi_tenant_host, mentions_brand, registrable_domain
 from .public_suffix import ascii_host
 
 BRAND_PACKS_DIR = pathlib.Path(__file__).with_name("brands")
-BUILTIN_BRAND_PACKS: tuple[str, ...] = ("global", "nl", "de")
+BUILTIN_BRAND_PACKS: tuple[str, ...] = ("global", "nl", "de", "fr")
 _PACK_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 

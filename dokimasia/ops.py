@@ -240,6 +240,48 @@ def due(name, spec, state, now, *, boot_at=0.0, locked=None):
     return now - state.get('success_at', 0) >= spec['interval']
 
 
+def summary_verdict_label(verdict: str, lang: str) -> str:
+    if lang == 'fr':
+        from . import i18n
+        return i18n.lookup('VERDICT_META', verdict, default=(verdict, 'info'), lang=lang)[0]
+    if verdict == 'overig':
+        return {'en': 'other', 'de': 'sonstige'}.get(lang, verdict)
+    return verdict
+
+
+def summary_portal_line(portal_link: str, lang: str) -> str:
+    if lang == 'fr':
+        from . import i18n
+        return i18n.t('notice.open_short', lang=lang, link=portal_link)
+    return f'Open: {portal_link}'
+
+
+def weekly_header_language(header: str) -> str | None:
+    from . import i18n
+    match = re.search(r'[0-9]{4}-W[0-9]{2}', header)
+    if match:
+        week = match.group()
+        for lang in i18n.SUPPORTED:
+            if header == i18n.t('weekly.header', lang=lang, week=week):
+                return lang
+    return None
+
+
+def _french_digest_shape(portal_link: str) -> str:
+    from . import i18n
+    verdicts = '|'.join(
+        re.escape(summary_verdict_label(key, 'fr'))
+        for key in ('safe', 'review', 'suspicious', 'phishing', 'overig')
+    )
+    count = rf'(?:{verdicts}) : [0-9]+'
+    header, bills, iban = (
+        re.escape(i18n.t(key, lang='fr', n='{count}')).replace(r'\{count\}', r'[0-9]+')
+        for key in ('digest.header', 'digest.bills', 'digest.iban_receipts')
+    )
+    tail = r'\n' + re.escape(summary_portal_line(portal_link, 'fr')) if portal_link else ''
+    return rf'{header}(?:\n{count}(?: · {count})*)?(?:\n{bills})?(?:\n{iban})?{tail}'
+
+
 def finish_digest(output, now):
     from . import notify
     outbox = STATE/'digest-outbox.json'
@@ -260,7 +302,8 @@ def finish_digest(output, now):
                  rf'(?:\n{count}(?: · {count})*)?(?:\n(?:Rekeningen|Bills|Rechnungen): [0-9]+)?'
                  r'(?:\n(?:IBAN-verificaties|IBAN verifications|IBAN-Verifikationen): [0-9]+)?'
                  rf'{tail}')
-        if not re.fullmatch(shape, item['text']):
+        if not (re.fullmatch(shape, item['text'])
+                or re.fullmatch(_french_digest_shape(portal_link), item['text'])):
             raise ValueError('digest outbox body is not a privacy-safe summary')
         event = notify.get_notifier(recipient=recipient).send(recipient, item['text'], txn_key=f'digest:{recipient}:'+item['day'])
         print(json.dumps({'job':'digest', 'event_id':event}), flush=True)
@@ -285,10 +328,10 @@ def finish_weekly_calibration(output, now):
         lines = text.splitlines()
         bad_urls = [u for u in re.findall(r'https?://\S+', text, flags=re.I)
                     if not portal_link or u != portal_link]
-        tail_bad = (lines[-1] != f'Open: {portal_link}') if portal_link else False
+        lang = weekly_header_language(lines[0]) if lines else None
         if (len(text) > 1400 or len(lines) < 3 or len(lines) > 10
-                or not re.fullmatch(r'📊 \*\*Dokimasia (?:Weekoverzicht — week|Weekly Summary — week|Wochenbericht — Woche) \d{4}-W\d{2}\*\*', lines[0])
-                or tail_bad
+                or lang is None
+                or (portal_link and lines[-1] != summary_portal_line(portal_link, lang))
                 or '@' in text or '€' in text or '$' in text or '£' in text
                 or re.search(r'\b(?:EUR|USD|GBP)\b', text)
                 or re.search(r'\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b', text)

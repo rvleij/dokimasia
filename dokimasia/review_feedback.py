@@ -120,6 +120,13 @@ def preview(d, source, *, allow_learning=True):
             'hard_veto': 'diese E-Mail hat ein hartes Warnsignal',
             'not_isolated': '„neues Nachrichtenformat“ war nicht die einzige weiche Warnung',
         }
+    elif lang == 'fr':
+        explanations = {
+            'protected_contact': 'l’expéditeur possède un libellé de contact manuel protégé',
+            'profile_missing': 'la structure du message n’a pas été enregistrée avec suffisamment de fiabilité',
+            'hard_veto': 'ce message présente un signal d’alerte fort',
+            'not_isolated': 'le nouveau format du message n’était pas le seul signal d’alerte faible',
+        }
     else:
         explanations = {
             'protected_contact': 'the sender has a protected manual contact label',
@@ -129,14 +136,7 @@ def preview(d, source, *, allow_learning=True):
         }
     loc_choices = i18n.catalog(lang).get('REVIEW_CHOICES') or CHOICES
     valid_mail_effect = i18n.t('review.valid_effect', lang=lang)
-    no_mail_effect = (
-        NO_MAIL_EFFECT if lang == 'nl'
-        else (
-            'Diese E-Mail und vorhandene Markierungen bleiben unverändert. Keine Sperre, kein Junk-Verschieben und kein rspamd-Training.'
-            if lang == 'de'
-            else 'This email and existing flags remain unchanged. No sender block, no Junk move, and no rspamd training.'
-        )
-    )
+    no_mail_effect = i18n.t('review.no_mail_effect', lang=lang)
     effects = {}
     for choice in CHOICES:
         label = loc_choices.get(choice, CHOICES[choice])
@@ -151,6 +151,8 @@ def preview(d, source, *, allow_learning=True):
                 verdict = 'Spam-oordeel opslaan' if spam else 'Oordeel “legitiem” opslaan'
             elif lang == 'de':
                 verdict = 'Spam-Urteil speichern' if spam else 'Urteil „legitim“ speichern'
+            elif lang == 'fr':
+                verdict = 'Enregistrer le verdict « indésirable »' if spam else 'Enregistrer le verdict « légitime »'
             else:
                 verdict = 'Save spam verdict' if spam else 'Save “legitimate” verdict'
             if not why and not spam and not profile['isolated']:
@@ -169,6 +171,11 @@ def preview(d, source, *, allow_learning=True):
                     text = (f'{verdict} für diese E-Mail{who}. Kein Muster gespeichert: {explanations[why]}. '
                             'Dokimasia prüft die nächste E-Mail erneut nach den bestehenden Regeln; '
                             'bisherige Lernregeln bleiben unverändert.')
+                elif lang == 'fr':
+                    who = f' de {sender}' if sender else ''
+                    text = (f'{verdict} pour ce message{who}. Aucun modèle mémorisé : {explanations[why]}. '
+                            'Dokimasia évaluera le prochain message selon les règles existantes ; '
+                            'les règles apprises précédemment restent inchangées.')
                 else:
                     who = f' from {sender}' if sender else ''
                     text = (f'{verdict} for this email{who}. No pattern remembered: {explanations[why]}. '
@@ -204,6 +211,19 @@ def preview(d, source, *, allow_learning=True):
                     if prior := d.get('prior_rule'):
                         p_lbl = localize_choice_label(prior["label"], lang=lang)
                         text += f' Ersetzt die vorherige Lernregel für diesen Absender ({p_lbl}).'
+                elif lang == 'fr':
+                    text = f'{verdict}. Mémorise ce modèle exact de message de {sender} dans {d["mailbox"]}. '
+                    if spam:
+                        text += ('La prochaine correspondance exacte sera déplacée vers AI Quarantine en mode déplacement, '
+                                 'sauf en présence de signaux nouveaux ou forts. Un verdict IA sûr ne suffit pas à annuler la correspondance.')
+                    else:
+                        text += ('Seul le signal faible « nouveau format de message » est écarté pour le même format '
+                                 'sans nouveaux signaux. Les autres avertissements restent applicables.')
+                    text += (f' Modèle : même type d’objet et même format de message, avec {len(profile["links"])} '
+                             'destination(s) de lien fixe(s) et les mêmes caractéristiques Reply-To et d’authentification.')
+                    if prior := d.get('prior_rule'):
+                        p_lbl = localize_choice_label(prior["label"], lang=lang)
+                        text += f' Remplace la règle apprise précédemment pour ce type d’objet de cet expéditeur ({p_lbl}).'
                 else:
                     text = f'{verdict}. Remembers this exact message pattern from {sender} in {d["mailbox"]}. '
                     if spam:
@@ -300,23 +320,17 @@ def preview(d, source, *, allow_learning=True):
             effect = effects['review_spam']
             text = i18n.t('review.spam_move', lang=lang)
             if target['labelled']:
-                text += (
-                    ' Dit vervangt het huidige afzenderlabel voor deze mailbox.' if lang == 'nl'
-                    else (' Dies ersetzt das aktuelle Absenderlabel für dieses Postfach.' if lang == 'de'
-                          else ' This replaces the current sender label for this mailbox.')
-                )
+                text += ' ' + i18n.t('review.replace_sender_label', lang=lang)
             if effect['outcome'] == 'learned':
-                text += (
-                    ' Bij geslaagde uitvoering slaat Dokimasia dit exacte patroon op.' if lang == 'nl'
-                    else (' Nach erfolgreicher Ausführung speichert Dokimasia dieses exakte Muster.' if lang == 'de'
-                          else ' Upon verified execution, Dokimasia saves this exact pattern.')
-                )
+                text += ' ' + i18n.t('review.learn_after_execution', lang=lang)
             else:
                 reason_text = explanations[effect['reason']]
                 if lang == 'nl':
                     text += f' Dokimasia onthoudt geen patroon: {reason_text}. De Junk-verplaatsing en spamtraining veranderen niet.'
                 elif lang == 'de':
                     text += f' Dokimasia merkt sich kein Muster: {reason_text}. Das Verschieben in Junk und Spam-Training bleiben unverändert.'
+                elif lang == 'fr':
+                    text += f' Dokimasia ne mémorise aucun modèle : {reason_text}. Le déplacement vers les indésirables et l’apprentissage restent inchangés.'
                 else:
                     text += f' Dokimasia does not remember a pattern: {reason_text}. The Junk move and spam training remain unchanged.'
             effect.update(label=loc_choices.get('review_spam', CHOICES['review_spam']), text=text)

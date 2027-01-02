@@ -1,4 +1,4 @@
-"""Trilingual localization registry for Dokimasia (`en` default, `nl` and `de` supported).
+"""Localization registry for Dokimasia (`en` default, `nl`, `de`, and `fr` supported).
 
 Language resolution order:
 1. Explicit ``lang`` argument passed to ``t()`` / ``lookup()`` / ``active_language()``.
@@ -11,13 +11,14 @@ import contextlib
 import contextvars
 from typing import Any, Iterator
 
-from . import de, en, nl
+from . import de, en, fr, nl
 
-SUPPORTED = ("en", "nl", "de")
+SUPPORTED = ("en", "nl", "de", "fr")
 CATALOGS: dict[str, dict[str, Any]] = {
     "en": en.STRINGS,
     "nl": nl.STRINGS,
     "de": de.STRINGS,
+    "fr": fr.STRINGS,
 }
 
 _REQUEST_LANG: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -33,6 +34,8 @@ def normalize_language(lang: str | None) -> str:
         return "nl"
     if code.startswith("de"):
         return "de"
+    if code.startswith("fr"):
+        return "fr"
     return "en"
 
 

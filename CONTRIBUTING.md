@@ -57,7 +57,7 @@ For scoring, baseline, or triage changes, include paired synthetic multi-turn se
 
 - **Community detection packs:** `dokimasia/packs/` (validate with `validate_detection_packs.py --json` and `replay_gap_suite.py --benchmark`).
 - **Brand packs:** `dokimasia/brands/`.
-- **Translations:** `dokimasia/i18n/` (`en`, `nl`, `de`).
+- **Translations:** `dokimasia/i18n/` (`en`, `nl`, `de`, `fr`).
 
 ---
 

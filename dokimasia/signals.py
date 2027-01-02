@@ -385,6 +385,8 @@ _LURE_DOMAIN_TOKENS = frozenset({
     "factuur", "rekening", "bezorging", "klantenservice",
     "anmelden", "anmeldung", "sicherheit", "zahlung", "rechnung", "konto",
     "paket", "lieferung", "kundenservice",
+    "paiement", "facture", "virement", "remboursement", "banque", "compte",
+    "connexion", "securite", "securise", "confirmer", "colis", "livraison", "suivi",
 })
 
 

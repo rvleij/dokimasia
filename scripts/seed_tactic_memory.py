@@ -220,6 +220,7 @@ TACTICS_DIR = Path(__file__).resolve().parents[1] / "deploy" / "tactics"
 PACK_FILES = {
     "global-en": TACTICS_DIR / "global-en.json",
     "nl": TACTICS_DIR / "nl.json",
+    "fr": TACTICS_DIR / "fr.json",
 }
 
 
@@ -230,6 +231,8 @@ def default_tactic_packs() -> tuple[str, ...]:
         packs = ["global-en"]
         if inst.instance.language == "nl" or "nl" in inst.brands.packs:
             packs.append("nl")
+        if inst.instance.language == "fr" or "fr" in inst.brands.packs:
+            packs.append("fr")
         return tuple(packs)
     return ("global-en", "nl")
 

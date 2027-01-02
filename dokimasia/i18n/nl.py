@@ -1267,7 +1267,7 @@ STRINGS = {
     "FEED_LABELS": {
         "disposable_email": "Wegwerpdomeinen (disposable-email-domains)",
         "openphish_host": "OpenPhish actieve phishinghosts",
-        "public_tactics": "Gecureerde NL/EN aanvalspatronen",
+        "public_tactics": "Gecureerde NL/EN/FR aanvalspatronen",
     },
     "portal.measured.none": "Geen extra risicokenmerken vastgelegd",
     "portal.measured.standard": "Standaard doorgelaten zonder afwijkingen",
@@ -1537,7 +1537,7 @@ STRINGS = {
     "portal.learning.col.folder": "Map",
     "portal.learning.col.processed": "Verwerkt / overgeslagen",
     "portal.learning.col.window": "Venster",
-    "portal.learning.packs_summary": "Community-detectiepacks ({saas} SaaS-domeinen · {rules} EN/NL tactiekregels)",
+    "portal.learning.packs_summary": "Community-detectiepacks ({saas} SaaS-domeinen · {rules} EN/NL/FR tactiekregels)",
     "portal.learning.packs_saas_heading": "Misbruikte SaaS-domeinen per categorie",
     "portal.learning.packs_rules_heading": "Declaratieve tactiekregels",
     "review.anchor.label": "Dit is een legitieme mail — en leg IBAN {iban} vast als betaalanker",
@@ -1625,7 +1625,7 @@ STRINGS = {
     "portal.stats.maturity_empty": "Nog geen gespreksprofielen beschikbaar.",
     "portal.stats.col.tier": "Relatieniveau",
     "portal.stats.packs_row_saas": "Community SaaS-misbruikpack (lokaal JSON)",
-    "portal.stats.packs_row_tactics": "Community EN/NL tactiekregels (lokaal JSON)",
+    "portal.stats.packs_row_tactics": "Community EN/NL/FR tactiekregels (lokaal JSON)",
     "portal.stats.pack_loaded": "Geladen",
     "portal.stats.signal_heading": "Signaalprecisie op beoordeelde kaarten (30 dagen)",
     "portal.stats.signal_heading_short": "Signaalprecisie (30 dagen)",
@@ -1857,6 +1857,7 @@ STRINGS = {
     "digest.iban_receipts": "IBAN-verificaties: {n}",
 
     # Weekly calibration summary (privacy-safe aggregate only)
+    "investigator.failed_closed": "Het onderzoek kon niet veilig worden afgerond ({reason}).",
     "weekly.header": "📊 **Dokimasia Weekoverzicht — week {week}**",
     "weekly.verdicts": "Gezin (7d): {total} mails",
     "weekly.decisions": "Besluiten (7d): {total} beoordeeld ({scam} terecht scam/spam · {fp} vals-positief)",
@@ -1952,6 +1953,10 @@ STRINGS = {
         "review_self": "Doe niets, ik handel het zelf af",
     },
     "review.remember_suffix": " — onthoud dit patroon",
+    "review.no_mail_effect": "Deze mail en de bestaande vlag blijven ongewijzigd. Geen blokkade, geen Junk-verplaatsing en geen rspamd-training.",
+    "review.no_mail_effect_short": "Deze mail en de bestaande vlag blijven ongewijzigd. Geen blokkade, geen Junk-verplaatsing en geen rspamd-training.",
+    "review.replace_sender_label": "Dit vervangt het huidige afzenderlabel voor deze mailbox.",
+    "review.learn_after_execution": "Bij geslaagde uitvoering slaat Dokimasia dit exacte patroon op.",
     "review.valid_effect": "Dokimasia slaat je oordeel “legitiem” op, zet de mail terug naar INBOX als deze in quarantaine stond en verwijdert Dokimasias eigen vlag (menselijke vlaggen blijven ongemoeid).",
     "review.spam_move": (
         "Dokimasia slaat je spam-oordeel op en zet de verplaatsing naar Junk in de wachtrij. "

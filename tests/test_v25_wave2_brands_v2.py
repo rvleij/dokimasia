@@ -127,7 +127,7 @@ class Wave2BrandPacksV2UnitTests(unittest.TestCase):
         summary = json.loads(res.stdout)
         self.assertTrue(summary["ok"])
         self.assertGreaterEqual(summary["total_brands"], 90)
-        self.assertEqual({p["name"] for p in summary["brand_packs"]}, {"global", "nl", "de"})
+        self.assertEqual({p["name"] for p in summary["brand_packs"]}, {"global", "nl", "de", "fr"})
 
     def test_2_2_capability_separation_shared_shortener_and_exclusive_trust(self):
         reg = brand_domains.load_brand_registry(("global", "nl"))

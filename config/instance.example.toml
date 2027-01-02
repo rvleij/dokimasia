@@ -5,7 +5,7 @@
 [instance]
 name = "My Dokimasia"
 timezone = "UTC"              # Any valid IANA timezone, e.g. "Europe/Amsterdam"; also seeds untouched quiet-hours & flag-report UTC defaults on migrate
-language = "en"               # "en" (default), "nl", or "de"
+language = "en"               # "en" (default), "nl", "de", or "fr"
 # public_url = "https://dokimasia.example.ts.net"  # Set when exposed via Tailscale Serve or reverse proxy
 
 # ---------------------------------------------------------------------------
@@ -88,7 +88,7 @@ operator_integrity = false
 # Brand Domain Packs (v2 schema: exclusive domains, shared services, shorteners, risk tiers)
 # ---------------------------------------------------------------------------
 [brands]
-packs = ["global"]            # Add "nl" or "de" for regional banks/government/telecom: ["global", "nl", "de"]
+packs = ["global"]            # Add "nl", "de", or "fr" for regional banks/government/telecom: ["global", "nl", "de", "fr"]
 # custom_file = "/config/custom/brands-custom.toml"  # Inherited additively by mailboxes unless replace_instance_packs = true
 
 # ---------------------------------------------------------------------------
@@ -97,7 +97,7 @@ packs = ["global"]            # Add "nl" or "de" for regional banks/government/t
 # [detection_packs]
 # saas_packs = ["saas_abuse_global"]
 # tactic_packs = ["tactics_community"]
-# taxonomy_packs = ["taxonomy_global", "taxonomy_nl", "taxonomy_de"]
+# taxonomy_packs = ["taxonomy_global", "taxonomy_nl", "taxonomy_de", "taxonomy_fr"]
 # custom_taxonomy_file = "/config/custom/taxonomy-custom.toml"
 
 # ---------------------------------------------------------------------------

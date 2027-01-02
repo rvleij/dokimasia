@@ -5,7 +5,7 @@ Reads PostgreSQL read-only to measure per-mailbox verdicts, human decision preci
 per signal source, Tier-3 clawbacks, tactic memory / public feed coverage, and
 behavior-learning readiness. Writes a detailed JSON report to
 $DOKIMASIA_OPS_STATE/weekly-calibration-latest.json (when writable) and prints a
-strictly privacy-safe plain-Dutch Matrix summary to stdout.
+localized, privacy-safe Matrix summary to stdout.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
-from dokimasia import baseline, instance as _instance
+from dokimasia import baseline, instance as _instance, ops
 
 MIN_BOUND_TRANSITIONS = 20
 TZ = ZoneInfo("Europe/Amsterdam")
@@ -350,7 +350,7 @@ def _short_name(mailbox: str) -> str:
 
 
 def format_matrix_summary(report: dict, *, lang: str | None = None) -> str:
-    """Render a strictly privacy-safe aggregate-only weekly summary (EN or NL)."""
+    """Render a localized aggregate-only weekly summary."""
     from dokimasia import i18n
     active = i18n.active_language(lang)
     week = str(report.get("week") or iso_week_key())
@@ -358,7 +358,7 @@ def format_matrix_summary(report: dict, *, lang: str | None = None) -> str:
     bv = v7.get("by_verdict") or {}
     total_mails = int(v7.get("total") or 0)
     parts_v = [
-        f"{({'en': 'other', 'de': 'sonstige'}.get(active, k) if k == 'overig' else k)} {int(bv[k])}"
+        f"{ops.summary_verdict_label(k, active)} {int(bv[k])}"
         for k in ("safe", "review", "suspicious", "phishing", "overig")
         if bv.get(k)
     ]
@@ -421,7 +421,8 @@ def format_matrix_summary(report: dict, *, lang: str | None = None) -> str:
             tot = int(stats.get("total") or 0)
             fp = int(stats.get("false_positive") or 0)
             note = i18n.t("weekly.signal_noise", lang=active) if tot >= 3 and sc == 0 and fp >= 3 else ""
-            sig_bits.append(f"{lbl} {sc}/{tot} scam{note}")
+            scam_label = "arnaque" if active == "fr" else "scam"
+            sig_bits.append(f"{lbl} {sc}/{tot} {scam_label}{note}")
         lines.append(i18n.t("weekly.signals_prefix", lang=active) + " · ".join(sig_bits))
 
     br = report.get("behavior_readiness") or {}
@@ -461,20 +462,27 @@ def format_matrix_summary(report: dict, *, lang: str | None = None) -> str:
     active_floods = int(mp2.get("active_floods") or 0)
     flood_suppressed = int(mp2.get("total_flood_suppressed") or 0)
     if arch_counts or active_floods > 0 or flood_suppressed > 0:
-        mp_bits = [f"{k} {n}" for k, n in sorted(arch_counts.items())]
+        mp_bits = []
+        for key, count in sorted(arch_counts.items()):
+            label = key
+            if active == "fr":
+                label = i18n.lookup("MAILBOX_ARCHETYPE_META", key, default=(key, "info"), lang=active)[0]
+            mp_bits.append(f"{label} {count}")
         if active_floods > 0 or flood_suppressed > 0:
             if active == "nl":
                 mp_bits.append(f"actieve vloeden {active_floods} ({flood_suppressed} gedempt)")
             elif active == "de":
                 mp_bits.append(f"aktive Fluten {active_floods} ({flood_suppressed} gedämpft)")
+            elif active == "fr":
+                mp_bits.append(f"vagues de courriels actives : {active_floods} ({flood_suppressed} alertes neutralisées)")
             else:
                 mp_bits.append(f"active floods {active_floods} ({flood_suppressed} suppressed)")
-        prefix = "Mailboxprofielen: " if active == "nl" else ("Postfachprofile: " if active == "de" else "Mailbox profiles: ")
+        prefix = {"nl": "Mailboxprofielen: ", "de": "Postfachprofile: ", "fr": "Profils des boîtes mail : "}.get(active, "Mailbox profiles: ")
         lines.append(prefix + " · ".join(mp_bits))
 
     portal_link = _portal_link()
     if portal_link:
-        lines.append(f"Open: {portal_link}")
+        lines.append(ops.summary_portal_line(portal_link, active))
     return "\n".join(lines)
 
 
@@ -485,13 +493,11 @@ def is_privacy_safe_summary(text: str) -> bool:
     lines = text.splitlines()
     if len(lines) < 3 or len(lines) > 10:
         return False
-    if not re.fullmatch(
-        r"📊 \*\*Dokimasia (?:Weekoverzicht — week|Weekly Summary — week|Wochenbericht — Woche) \d{4}-W\d{2}\*\*",
-        lines[0],
-    ):
+    lang = ops.weekly_header_language(lines[0])
+    if lang is None:
         return False
     portal_link = _portal_link()
-    if portal_link and lines[-1] != f"Open: {portal_link}":
+    if portal_link and lines[-1] != ops.summary_portal_line(portal_link, lang):
         return False
     if EMAIL_RE.search(text) or "@" in text:
         return False

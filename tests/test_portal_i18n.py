@@ -1,7 +1,9 @@
-"""Comprehensive trilingual (EN / NL / DE) localization tests for portal pages and research results."""
+"""Localization tests for portal pages and research results."""
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timezone
+from string import Formatter
 import unittest
 
 from dokimasia import (
@@ -13,7 +15,7 @@ from dokimasia import (
     investigator,
     portal_pages,
 )
-from dokimasia.i18n import de, en, nl
+from dokimasia.i18n import de, en, fr, nl
 from dokimasia.i18n.localize import localize_research_text, localize_signal_text
 
 # Dutch phrases that must NEVER leak into English or German rendered portal pages.
@@ -154,7 +156,7 @@ def _sample_decision_dict() -> dict:
     }
 
 
-class PortalTrilingualLocalizationTests(unittest.TestCase):
+class PortalLocalizationTests(unittest.TestCase):
     def test_catalog_key_parity_across_en_nl_de(self):
         self.assertEqual(set(en.STRINGS), set(nl.STRINGS))
         self.assertEqual(set(en.STRINGS), set(de.STRINGS))
@@ -162,6 +164,146 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
             if isinstance(value, dict):
                 self.assertEqual(set(value), set(nl.STRINGS[key]), f"NL nested mismatch on {key}")
                 self.assertEqual(set(value), set(de.STRINGS[key]), f"DE nested mismatch on {key}")
+
+    def test_french_catalog_has_all_keys_and_format_fields(self):
+        def fields(template):
+            return Counter(
+                (key, spec, conversion)
+                for _, key, spec, conversion in Formatter().parse(template)
+                if key is not None
+            )
+
+        def compare(english, french):
+            self.assertIs(type(french), type(english))
+            if isinstance(english, dict):
+                self.assertEqual(set(english), set(french))
+                for key in english:
+                    with self.subTest(key=key):
+                        compare(english[key], french[key])
+            elif isinstance(english, tuple):
+                self.assertEqual(len(english), len(french))
+                for left, right in zip(english, french):
+                    compare(left, right)
+            elif isinstance(english, str):
+                self.assertEqual(fields(english), fields(french))
+
+        compare(en.STRINGS, fr.STRINGS)
+        self.assertEqual(i18n.normalize_language("fr-FR"), "fr")
+        self.assertEqual(i18n.t("nav.overview", lang="fr"), "Vue d’ensemble")
+
+    def test_french_decision_detail_localizes_historical_signals(self):
+        with i18n.use_language("fr"):
+            html = decision_pages.detail(_sample_decision_dict(), may_answer=False)
+        self.assertIn('<html lang="fr">', html)
+        self.assertIn('/language?lang=fr', html)
+        self.assertIn('Décompte de référence (contexte)', html)
+        for leak in DUTCH_LEAK_MARKERS:
+            self.assertNotIn(leak, html)
+
+    def test_french_cleared_floor_uses_localized_canonical_verdicts(self):
+        cases = (
+            ({"floor": "safe"}, "Sûr"),
+            ({"floor": "review"}, "À vérifier → Sûr"),
+            ({"floor": "review", "first_floor": "review"}, "À vérifier → Sûr"),
+            ({"floor": "safe", "first_floor": "review"}, "À vérifier → Sûr"),
+        )
+        with i18n.use_language("fr"):
+            for evidence, label in cases:
+                with self.subTest(evidence=evidence):
+                    self.assertEqual(
+                        decision_pages._rule_floor_label(evidence, cleared=True),
+                        f"seuil minimal des règles : {label}",
+                    )
+
+    def test_french_mail_diagnostics_localize_runtime_and_verdict_reasons(self):
+        row = {
+            "mailbox": "alice@example.com",
+            "analysis": {
+                "ref": "M-123",
+                "report": "Diagnostic report",
+                "runs": [{
+                    "kind": "initial",
+                    "outcome": "review",
+                    "events": [{
+                        "stage": "ocr_page",
+                        "outcome": "timeout",
+                        "metrics": {"page_no": 2},
+                        "duration_ms": 15,
+                    }],
+                }],
+                "summary": {
+                    "first_warning": {"after": 1, "reason": "dmarc_fail"},
+                },
+            },
+        }
+        with i18n.use_language("fr-FR"):
+            html = portal_pages.mail_detail(row, ["alice"], "")
+        self.assertIn("Chronologie de l’analyse du message", html)
+        self.assertIn("Analyse initiale", html)
+        self.assertIn("Délai dépassé", html)
+        self.assertIn("Page 2", html)
+        self.assertIn("Durée de 15 ms", html)
+        self.assertIn("Échec DMARC", html)
+        self.assertIn("Rapport détaillé du dossier (en anglais)", html)
+
+    def test_french_statistics_groups_feed_counts_with_narrow_no_break_space(self):
+        data = {"feeds": [{"feed": "openphish_host", "status": "ok", "item_count": 12345}]}
+        with i18n.use_language("fr"):
+            html = portal_pages.statistics(data, ["alice"], "")
+        self.assertIn("<td>12\u202f345</td>", html)
+
+    def test_french_mailbox_recovery_localizes_guidance(self):
+        with i18n.use_language("fr"):
+            html = decision_pages.mailbox_recovery_page(
+                {
+                    "mailbox": "alice@example.com",
+                    "policy_id": 2,
+                    "paused": True,
+                    "uncertain_count": 1,
+                    "actions": [{"action_id": 33, "effective_action": "spam_to_junk"}],
+                },
+                mb_label="alice",
+                csrf_token="fixture-csrf-token",
+                review_token="fixture-review-token",
+            )
+        self.assertIn("Reprise des écritures IMAP : Alice", html)
+        self.assertIn("Actions incertaines : 1", html)
+        self.assertIn("déplacement manuel a abouti ou a créé un doublon", html)
+        self.assertIn("Confirmer la vérification et reprendre les écritures", html)
+
+    def test_french_localizes_upstream_historical_signal_templates(self):
+        self.assertEqual(
+            localize_signal_text(
+                "mogelijk lijken-op-domein (controle nodig) first.example ~ second.example",
+                "fr",
+            ),
+            "domaines potentiellement similaires (à vérifier) : first.example ~ second.example",
+        )
+        self.assertEqual(
+            localize_signal_text(
+                "linktekst example.org loopt via ondoorzichtige clickhost tracker.example (controle nodig)",
+                "fr",
+            ),
+            "le lien « example.org » passe par le domaine de suivi opaque tracker.example (à vérifier)",
+        )
+        self.assertEqual(
+            localize_signal_text(
+                "eigen domein, wijkt af: gewijzigd telefoonnummer in handtekening",
+                "fr",
+            ),
+            "Écarts sur votre propre domaine : changement de numéro de téléphone dans la signature",
+        )
+        self.assertEqual(
+            localize_research_text("VirusTotal: 3 scanners melden misbruik bij example.org.", "fr"),
+            "VirusTotal : 3 moteur(s) d’analyse signalent une activité malveillante pour example.org.",
+        )
+        evidence = localize_research_text(
+            "DNS voor example.org: geen A-record. "
+            "Domein example.org is pas 2 dagen geleden geregistreerd (<30 dagen).",
+            "fr",
+        )
+        self.assertIn("DNS pour example.org : aucun enregistrement A.", evidence)
+        self.assertIn("Le domaine example.org a été enregistré il y a seulement 2 jours (< 30 jours).", evidence)
 
     def test_decision_detail_page_has_zero_dutch_leaks_in_en_and_de(self):
         d = _sample_decision_dict()
@@ -313,13 +455,17 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
             self.assertNotEqual(localize_signal_text(s, "de"), s, f"DE untranslated: {s}")
 
     def test_llm_prompts_respect_explicit_en_nl_de_language(self):
-        for lang, expected_word in (("en", "English"), ("nl", "Dutch"), ("de", "German")):
+        for lang, expected_word in (("en", "English"), ("nl", "Dutch"), ("de", "German"), ("fr", "French")):
             prompt = investigator.build_investigator_system_prompt("nonce123", lang=lang)
             self.assertIn(f"concise {expected_word}", prompt)
         self.assertIn("English", classify.second_opinion_system_prompt("en"))
         self.assertIn("Nederlands", classify.second_opinion_system_prompt("nl"))
         self.assertIn("German", classify.second_opinion_system_prompt("de"))
         self.assertIn("German", classify.system_prompt("de"))
+        self.assertIn("French", classify.system_prompt("fr"))
+        self.assertIn("French", classify.second_opinion_system_prompt("fr"))
+        self.assertNotIn("short reason in English", classify.system_prompt("fr"))
+        self.assertNotIn("conclusion in English", classify.second_opinion_system_prompt("fr"))
 
     def test_portal_learning_and_investigated_localize_contact_kind_and_research(self):
         row = {
@@ -368,6 +514,15 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
         self.assertIn("AI investigation — Payment details differ", en_msg)
         self.assertIn("KI-Untersuchung — Zahlungsdaten weichen ab", de_msg)
         self.assertIn("AI-onderzoek — Betaalgegevens wijken af", nl_msg)
+
+    def test_french_night_summary_shares_one_localized_inbox_link(self):
+        rows = [dict(kind="mail", mailbox="robin@example.com", notice_sender="Sender", subject=subject)
+                for subject in ("Premier message", "Deuxième message")]
+        summary = decision_notices.render_night(rows, lang="fr")
+        self.assertEqual(summary.count("Ouvrir : "), 1)
+        self.assertNotIn("Open: ", summary)
+        self.assertIn("Premier message", summary)
+        self.assertIn("Deuxième message", summary)
 
     def test_decision_notices_explicit_lang_applies_to_mail_explanation(self):
         row = {
@@ -425,6 +580,7 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
             "en": ("Investigations", "Deep AI", "IBAN Receipts", "Flag Checks", "Reset"),
             "nl": ("Onderzoeken", "Diep AI-onderzoek", "IBAN-verificaties", "Signaalcontroles", "Wis filters"),
             "de": ("Untersuchungen", "KI-Tiefenprüfung", "IBAN-Belege", "Regelprüfungen", "Zurücksetzen"),
+            "fr": ("Enquêtes", "Enquêtes IA", "Vérifications IBAN", "Contrôles des alertes", "Réinitialiser"),
         }
         empty_data = {
             "available": True,
@@ -449,7 +605,7 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
                     self.assertIn(iban_lbl, page_html)
                     self.assertIn(flags_lbl, page_html)
                     self.assertIn('<span class="sub-tab-count">1</span>', page_html)
-                    if lang in ("en", "de"):
+                    if lang in ("en", "de", "fr"):
                         for marker in DUTCH_LEAK_MARKERS:
                             self.assertNotIn(marker, page_html)
                 self.assertIn(reset_lbl, flags_html)
@@ -482,6 +638,10 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
             "afzender bob@evil.example geblokkeerd (kaart) — vloer suspicious, niet automatisch junk, geen rspamd-training. Ongedaan: zet contact.kind terug (approved_by=card).",
             "gevestigde relatie (5 in / 3 uit), maar de mail wijkt af: eerste keer deze vorm bij deze afzender",
             "Ongebruikelijk veel berichten van deze afzender in één uur (25)",
+            "Ongebruikelijk veel berichten van deze afzender in één dag (80)",
+            "Ongebruikelijk veel berichten van deze afzender in één week (240)",
+            "bekende phishing-URL (OpenPhish: evil.example)",
+            "bekend phishing-domein in publieke lijst (OpenPhish: evil.example; controle nodig)",
             "zelfde campagnereferentie al 4x eerder gezien (zelfde afzenderdomein en vorm)",
             "nieuw hard bewijs ondanks oudere conclusie",
         ]
@@ -489,15 +649,22 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
             self.assertEqual(localize_signal_text(s, "nl"), s)
             en_s = localize_signal_text(s, "en")
             de_s = localize_signal_text(s, "de")
+            fr_s = localize_signal_text(s, "fr")
             self.assertNotEqual(en_s, s, f"EN untranslated: {s}")
             self.assertNotEqual(de_s, s, f"DE untranslated: {s}")
+            self.assertNotEqual(fr_s, s, f"FR untranslated: {s}")
+        self.assertIn("une heure", localize_signal_text("Ongebruikelijk veel berichten van deze afzender in één uur (25)", "fr"))
+        self.assertIn("une journée", localize_signal_text("Ongebruikelijk veel berichten van deze afzender in één dag (80)", "fr"))
+        self.assertIn("une semaine", localize_signal_text("Ongebruikelijk veel berichten van deze afzender in één week (240)", "fr"))
+        self.assertIn("URL d’hameçonnage connue (OpenPhish : evil.example)", localize_signal_text("bekende phishing-URL (OpenPhish: evil.example)", "fr"))
+        self.assertIn("à vérifier", localize_signal_text("bekend phishing-domein in publieke lijst (OpenPhish: evil.example; controle nodig)", "fr"))
         self.assertEqual(
             localize_signal_text("virustotal: bad.example 3/90 malicious, 1 suspicious", "de"),
             "virustotal: bad.example 3/90 bösartig, 1 verdächtig",
         )
         self.assertEqual(localize_signal_text("bekend: 1 in / 1 uit, 1 antwoorden", "en"), "known: 1 in / 1 out, 1 reply")
         self.assertEqual(localize_signal_text("bekend: 1 in / 1 uit, 1 antwoorden", "de"), "bekannt: 1 ein / 1 aus, 1 Antwort")
-        blocked_en = localize_signal_text(signals[-5], "en")
+        blocked_en = localize_signal_text(signals[20], "en")
         self.assertNotIn("contact.kind", blocked_en)
         self.assertNotIn("approved_by=card", blocked_en)
 
@@ -515,15 +682,21 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
             self.assertEqual(localize_research_text(r, "nl"), r)
             self.assertNotEqual(localize_research_text(r, "en"), r)
             self.assertNotEqual(localize_research_text(r, "de"), r)
+            self.assertNotEqual(localize_research_text(r, "fr"), r)
         self.assertEqual(
             _translate_block_reason("actief verzoek: credentials, payment (onbekende afzender)", "de"),
             "aktive Anfrage: Zugangsdaten, Zahlung (unbekannter Absender)",
+        )
+        self.assertEqual(
+            _translate_block_reason("actief verzoek: credentials, payment (onbekende afzender)", "fr"),
+            "demande active : identifiants, paiement (expéditeur inconnu)",
         )
 
         # Bounded recursion / O(n) check on adversarial nested tokens
         t0 = time.perf_counter()
         nested = "thread-afwijking: " * 2000 + "onbekende afzender of domeinwissel in bestaande thread"
         localize_signal_text(nested, "en")
+        localize_signal_text(nested, "fr")
         localize_signal_text("gevestigde relatie (1 in / 2 uit), maar de mail wijkt af: " + "a, " * 2000, "de")
         self.assertLess((time.perf_counter() - t0) * 1000.0, 200.0)
 
@@ -536,6 +709,7 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
             ("en", "Trust this sender", "not available yet"),
             ("nl", "Vertrouw deze afzender", "nog niet beschikbaar"),
             ("de", "Diesem Absender vertrauen", "noch nicht verfügbar"),
+            ("fr", "Faire confiance à cet expéditeur", "pas encore disponible"),
         ):
             with i18n.use_language(lang):
                 self.assertEqual(card_server._initial_choices()[0][1], expected_action)
@@ -548,7 +722,7 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
                 )
                 self.assertIn(i18n.t("card.render.footer", days=14), txt)
 
-        # 2. Classify & imap_context German support
+        # 2. Classify & imap_context German and French support
         de_auth = classify.auth_line(
             {"authserv": "mx.example", "spf": "pass", "dkim": "pass", "dmarc": "pass"},
             lang="de",
@@ -561,6 +735,12 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
         self.assertIn("Postfachverlauf-Kontext", de_ctx)
         self.assertIn("  Von: a@b.de", de_ctx)
         self.assertIn("  Betreff: Hallo", de_ctx)
+
+        fr_ctx, _nonce_fr = imap_context.format_untrusted_context(
+            {"sender_messages": [{"folder": "INBOX", "date": "2026-12-01", "from_addr": "a@b.example", "subject": "Bonjour", "excerpt": "Texte"}]},
+            lang="fr",
+        )
+        self.assertIn("Historique de la boîte mail", fr_ctx)
 
         # 3. Alert VirusTotal line & Risk check without internal token
         from dokimasia.classify import Verdict
@@ -581,10 +761,11 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
         self.assertIn("requested per model", expl_en)
         self.assertNotIn("model asks_for", expl_en)
 
-        # 4. Review legacy labels, stored NL label localization & manual receipt in EN/DE
+        # 4. Review legacy labels, stored NL label localization & manual receipt in EN/DE/FR
         for lang, legacy_lbl, expected_remember, restore_txt in (
             ("en", "Move to Junk", "This is spam — remember this pattern", "was retracted."),
             ("de", "Nach Junk", "Dies ist Spam — dieses Muster merken", "wurde zurückgenommen."),
+            ("fr", "Déplacer vers les indésirables", "C’est un message indésirable — mémoriser ce modèle", "a été retiré."),
         ):
             with i18n.use_language(lang):
                 self.assertEqual(review_feedback.receipt_label({"kind": "mail", "choice": "junk"}), legacy_lbl)
@@ -600,7 +781,7 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
         count_re = re.compile(r'(?:safe|review|suspicious|phishing|overig|other|sonstige): [0-9]+')
         self.assertTrue(count_re.fullmatch("sonstige: 3"))
 
-        # 6. Catalog key parity across en/nl/de
+        # 6. Catalog key parity across en/nl/de/fr
         def _leaf_keys(d, prefix=""):
             out = set()
             for k, v in d.items():
@@ -610,6 +791,7 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
 
         self.assertEqual(_leaf_keys(en.STRINGS), _leaf_keys(nl.STRINGS))
         self.assertEqual(_leaf_keys(en.STRINGS), _leaf_keys(de.STRINGS))
+        self.assertEqual(_leaf_keys(en.STRINGS), _leaf_keys(fr.STRINGS))
         self.assertEqual(
             localize_signal_text("afzenderdomein past niet bij geclaimd merk 'Zalando'", lang="en"),
             "sender domain does not match claimed brand 'Zalando'",
@@ -619,10 +801,136 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
             "Absenderdomain passt nicht zur beanspruchten Marke 'Zalando'",
         )
         self.assertEqual(
+            localize_signal_text("afzenderdomein past niet bij geclaimd merk 'Zalando'", lang="fr"),
+            "le domaine d’expéditeur ne correspond pas à la marque revendiquée « Zalando »",
+        )
+        self.assertEqual(
             localize_signal_text("afzenderdomein past niet bij geclaimd merk", lang="en"),
             "sender domain does not match claimed brand",
         )
         self.assertIn("ai_brand_domain_mismatch", portal_pages.SIGNAL_LABELS)
+
+    def test_french_portal_ux_and_routes(self):
+        broken_mt = (
+            "L'enquêteur court",
+            "Filter l'investigateur",
+            "Courses profondes d'IA",
+            "Décisions relatives à l ' homme",
+            "Haut de la page Doubt",
+            "Défaut de verdict",
+            "Légitatif",
+            "Quaranti",
+            "Coque ouverte",
+            "Le flânage",
+            "heures à gauche",
+            "comparaison des ombres",
+            "15h / 1h p95",
+            "Flaggué",
+            "Comportementmètre",
+        )
+        now = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+        labels = ["alice@example.com"]
+        with i18n.use_language("fr"):
+            # Breadcrumb back-link resolves French parent labels cleanly
+            nav_html = decision_pages._navigation(
+                "alice@example.com",
+                active_tab="mail",
+                trail=("Flux de messages", "/mail", "Détails du message"),
+            )
+            self.assertIn("/language?lang=fr", nav_html)
+            self.assertIn('aria-current="true">FR</a>', nav_html)
+            self.assertIn("Retour à Flux de messages", nav_html)
+
+            # Overview
+            inbox_html = decision_pages.inbox(
+                rows=[], recent=[], labels=labels, selected="", running=[],
+                stats={"now": now, "days": [(now.date(), 3)], "week": 5, "activity": {}},
+            )
+            # Mail stream
+            stream_html = portal_pages.mail_stream(
+                {"available": True, "rows": [], "counts_7d": {"total": 4, "safe": 3, "review": 1, "high": 0}, "has_more": False},
+                labels, "",
+            )
+            # Mail detail
+            detail_html = portal_pages.mail_detail(
+                {
+                    "mailbox": "alice@example.com",
+                    "from_addr": "facturation@fournisseur.example",
+                    "from_domain": "fournisseur.example",
+                    "subject": "Facture décembre",
+                    "first_seen": now.timestamp(),
+                    "verdict": "review",
+                    "confidence": 0.72,
+                    "category": "bill",
+                    "model": "test-model",
+                    "decision_id": 42,
+                    "decision_status": "open",
+                    "measured": {"hits": ["bekende phishing-URL (OpenPhish: evil.example)"]},
+                    "contact": {"kind": "organisatie", "kind_source": "auto"},
+                },
+                labels, "",
+            )
+            # Investigations hub (AI + IBAN)
+            inv_html = portal_pages.investigated(
+                {"available": True, "runs": [], "counts_7d": {}, "pending_receipts": [], "resolved_receipts": [], "outbox_30d": None, "quotas_7d": None, "has_more": False},
+                labels, "", subtab="ai",
+            )
+            # Learning
+            learning_html = portal_pages.learning(
+                {"available": True, "rows": [], "counts": {}, "infra": [], "tactics": [], "public_tactics": [], "anchors": [], "link_hosts": [], "sister_domains": [], "brand_domains": [], "norms": [], "conv": {}, "backfill": [], "packs": {"saas_count": 10, "tactic_count": 5}, "has_more": False},
+                labels, "",
+            )
+            # Statistics
+            stats_html = portal_pages.statistics(
+                {"available": True, "mails_7d": 10, "mails_30d": 40, "decisions_7d": {"scam": 1, "valid": 2, "self": 0}, "verdicts_7d": [], "behavior": [], "signals": [], "signals_all": [], "feeds": [], "packs": {"saas_count": 10, "tactic_count": 5}},
+                labels, "",
+            )
+            # Status dashboard
+            status_html = portal_pages.status_dashboard(
+                {"version": "2026.12.26", "python": "3.12", "db_ok": True, "db_ms": 2, "schema_version": 37, "containers": [], "mailboxes": []},
+                labels, "",
+            )
+            # Mailbox recovery page
+            recovery_html = decision_pages.mailbox_recovery_page(
+                {
+                    "mailbox": "alice@example.com",
+                    "policy_id": 1,
+                    "uncertain_count": 0,
+                    "paused": True,
+                    "exceeds_limit": False,
+                    "actions": [],
+                },
+                mb_label="alice",
+                csrf_token="tok",
+                selected="alice",
+            )
+
+            for name, page_html in (
+                ("inbox", inbox_html),
+                ("stream", stream_html),
+                ("detail", detail_html),
+                ("investigated", inv_html),
+                ("learning", learning_html),
+                ("statistics", stats_html),
+                ("status", status_html),
+                ("recovery", recovery_html),
+            ):
+                with self.subTest(page=name):
+                    self.assertIn('<html lang="fr">', page_html)
+                    self.assertIn("/language?lang=fr", page_html)
+                    for marker in DUTCH_LEAK_MARKERS:
+                        self.assertNotIn(marker, page_html)
+                    for bad in broken_mt:
+                        self.assertNotIn(bad, page_html)
+            self.assertIn("Ouvrir le dossier #42", detail_html)
+            self.assertIn("Exécutions de l’enquêteur IA", inv_html)
+            self.assertIn("Répartition des verdicts", stats_html)
+            self.assertIn("Flux de messages", stream_html)
+            # PR #281 French brand_mismatch_risk parity check
+            self.assertIn("facture ou de paiement", i18n.lookup("DIAGNOSTICS_REASONS", "brand_mismatch_risk"))
+            self.assertIn("facture ou de paiement", i18n.lookup("DIAGNOSTICS_EXTRA_BLOCKERS", "brand_mismatch_risk"))
+
+
 
 
 from tests.instance_fixture import module_hooks as _inst_hooks

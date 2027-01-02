@@ -218,6 +218,16 @@ class TacticMemoryPgTests(DecisionFixture, unittest.TestCase):
             [],
         )
 
+    def test_french_public_tactic_storage_and_idempotent_retry(self):
+        fields = dict(tactic_key="fr-vitale-test", category="phishing", lang="fr",
+                      tactic_summary="Tentative de renouvellement frauduleux de carte Vitale", tags=["fr"])
+        result = tm.upsert_public_tactic(self.admin, **fields, vec=_unit_vec(2))
+        self.assertEqual(result["status"], "upserted")
+        self.assertEqual(tm.upsert_public_tactic(self.admin, **fields, key="")["status"], "unchanged")
+        with self.admin.cursor() as cur:
+            cur.execute("SELECT lang FROM dokimasia.public_tactic_memory WHERE tactic_key = %s", (fields["tactic_key"],))
+            self.assertEqual(cur.fetchone()[0], "fr")
+
     def test_public_tactic_memory_reuses_single_embedding_across_mailboxes(self):
         r_pub = tm.upsert_public_tactic(
             self.admin,
