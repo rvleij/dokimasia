@@ -237,7 +237,7 @@ def render_mail_flow_svg(flow: dict | None, *, period_days: int = 30) -> str:
         (i18n.t('portal.stats.flow.stage.triage'), i18n.t('portal.stats.flow.node.review'), t_review),
         (i18n.t('portal.stats.flow.stage.triage'), i18n.t('portal.stats.flow.node.suspicious'), t_susp),
         (i18n.t('portal.stats.flow.stage.triage'), i18n.t('portal.stats.flow.node.phishing'), t_phish),
-        (i18n.t('portal.stats.flow.stage.investigator'), i18n.t('portal.stats.flow.node.ai_cleared'), i_cleared),
+        (i18n.t('portal.stats.flow.stage.investigator'), i18n.t('portal.stats.flow.node.ai_cleared'), i_cleared_vis),
         (i18n.t('portal.stats.flow.stage.investigator'), i18n.t('portal.stats.flow.node.ai_held'), i_held),
         (i18n.t('portal.stats.flow.stage.investigator'), i18n.t('portal.stats.flow.node.ai_upgraded'), i_upgraded),
         (i18n.t('portal.stats.flow.stage.outcomes'), i18n.t('portal.stats.flow.node.human_valid'), d_valid),

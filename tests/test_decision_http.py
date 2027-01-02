@@ -142,7 +142,7 @@ class DecisionHTTP(DecisionFixture, unittest.TestCase):
             active_lbl = selected.capitalize() if is_filt else 'Alle mailboxen'
             btn_cls = 'nav-picker-btn is-filtered' if is_filt else 'nav-picker-btn'
             mb_items = [
-                f'<a href="/mailbox-scope?mailbox=all"{"" if is_filt else " aria-current=\"true\""}>'
+                f'<a href="/mailbox-scope?mailbox="{"" if is_filt else " aria-current=\"true\""}>'
                 f'<span class="picker-label">Alle mailboxen</span></a>'
             ]
             for lbl in sorted(labels):

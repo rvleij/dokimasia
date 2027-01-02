@@ -1804,11 +1804,10 @@ def statistics(data: dict, labels, selected: str, *, period_days: int | None = N
         (inv.get('rate_7d_pct') or 0.0) if win_days == 7
         else (inv.get('rate_30d_pct') if inv.get('rate_30d_pct') is not None else (inv.get('rate_7d_pct') or 0.0))
     )
-    by_out_win = (
-        (inv.get('by_outcome_7d') or {})
-        if win_days == 7 and inv.get('by_outcome_7d')
-        else (inv.get('by_outcome_30d') or {})
-    )
+    if win_days == 7:
+        by_out_win = inv.get('by_outcome_7d') if isinstance(inv.get('by_outcome_7d'), dict) else {}
+    else:
+        by_out_win = inv.get('by_outcome_30d') or {}
     if win_days == 30 and inv_cleared_win == 0 and inv_upgraded_win == 0 and by_out_win:
         inv_cleared_win = sum(int(by_out_win.get(k) or 0) for k in ('soft_clear', 'iban_verified_clear', 'iban_observed_clear'))
         inv_upgraded_win = int(by_out_win.get('upgrade') or 0)
@@ -1905,7 +1904,7 @@ def statistics(data: dict, labels, selected: str, *, period_days: int | None = N
             f'<tr><td>{dp._badge(lbl, tone)}</td><td><strong>{n}</strong> ({pct:.1f}%)</td>'
             f'<td class="col-bar-45">{_bar(pct, tone)}</td></tr>'
         )
-    by_out_disp = by_out_win or (inv.get('by_outcome_30d') or {})
+    by_out_disp = by_out_win
     inv_tot_disp = sum(int(v or 0) for v in by_out_disp.values())
     ob = inv.get('outbox_30d') or {}
     rec_f = inv.get('iban_receipts') or {}

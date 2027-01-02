@@ -77,12 +77,13 @@ a:hover{color:var(--accent-hover)}
 .picker-caret{font-size:.72rem;opacity:.7;margin-inline-start:.05rem}
 .nav-popover{padding:.35rem;border:1px solid var(--border);border-radius:.75rem;background:var(--surface-elev);color:var(--text);box-shadow:var(--shadow-lg);min-width:11.5rem;max-width:min(18rem,calc(100dvw - 2rem));max-height:min(22rem,calc(100dvh - 5rem));overflow:auto}
 .nav-popover:popover-open{display:flex;flex-direction:column;gap:.12rem}
-.nav-popover a{display:flex;align-items:center;justify-content:space-between;gap:.75rem;min-height:38px;padding:.38rem .68rem;border-radius:.48rem;text-decoration:none;color:var(--text);font-size:.89rem;font-weight:550;transition:background-color .12s ease,color .12s ease}
-.nav-popover a:hover{background:var(--surface-2);color:var(--text)}
-.nav-popover a[aria-current]{background:var(--accent-soft);color:var(--accent);font-weight:700}
-.nav-popover a[aria-current] .picker-label::before{content:"✓ ";font-weight:800}
+.nav-popover form{margin:0}
+.nav-popover a,.nav-popover button{display:flex;align-items:center;justify-content:space-between;gap:.75rem;width:100%;min-height:38px;padding:.38rem .68rem;border:0;border-radius:.48rem;background:transparent;text-decoration:none;color:var(--text);font:inherit;font-size:.89rem;font-weight:550;text-align:left;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.nav-popover a:hover,.nav-popover button:hover{background:var(--surface-2);color:var(--text)}
+.nav-popover a[aria-current],.nav-popover button[aria-current]{background:var(--accent-soft);color:var(--accent);font-weight:700}
+.nav-popover a[aria-current] .picker-label::before,.nav-popover button[aria-current] .picker-label::before{content:"✓ ";font-weight:800}
 .picker-code{font-size:.74rem;font-weight:700;letter-spacing:.03em;color:var(--muted);padding:.05rem .32rem;border-radius:.3rem;background:var(--surface-2)}
-.nav-popover a[aria-current] .picker-code{background:var(--accent);color:#fff}
+.nav-popover a[aria-current] .picker-code,.nav-popover button[aria-current] .picker-code{background:var(--accent);color:#fff}
 @supports(position-area:block-end){.nav-popover{inset:auto;margin:0;margin-block-start:.35rem;position-area:block-end span-inline-start;position-try-fallbacks:flip-block,flip-inline,flip-block flip-inline}}
 @supports not (position-area:block-end){.nav-popover{position:fixed;inset-block-start:calc(3.6rem + env(safe-area-inset-top));inset-inline-end:max(1rem,env(safe-area-inset-right));inset-inline-start:auto;inset-block-end:auto;margin:0}}
 .jump-nav{display:flex;align-items:center;flex-wrap:wrap;gap:.35rem .45rem;margin:.25rem 0 1rem}
@@ -346,7 +347,7 @@ progress.catchup-bar::-moz-progress-bar{background:var(--accent);border-radius:9
 .drawer-sub-block h3{margin-top:0}
 .approval-empty-list{display:flex;flex-wrap:wrap;gap:.45rem .75rem;margin:.35rem 0 0;padding:0;list-style:none}
 .approval-empty-list li{font-size:.88rem;color:var(--muted)}
-@media(pointer:coarse){.tabs a,nav.mail-filter a,.sub-tabs a,.pill-group a,.jump-nav a,.nav-picker-btn,.nav-popover a,.back-btn,.step-btn,.period-toggle a,.btn-sm,.tap,.filter-bar button,.filters button,.filter-bar select,.filter-bar input[type=search],.checks,.flag-filter-reset,.dialog-actions button{min-height:44px}}
+@media(pointer:coarse){.tabs a,nav.mail-filter a,.sub-tabs a,.pill-group a,.jump-nav a,.nav-picker-btn,.nav-popover a,.nav-popover button,.back-btn,.step-btn,.period-toggle a,.btn-sm,.tap,.filter-bar button,.filters button,.filter-bar select,.filter-bar input[type=search],.checks,.flag-filter-reset,.dialog-actions button{min-height:44px}}
 @media(max-width:54rem){html{scroll-padding-top:calc(6.5rem + env(safe-area-inset-top))}[id]{scroll-margin-top:calc(6.5rem + env(safe-area-inset-top))}.nav-bar{gap:.45rem .75rem}.tabs{order:3;flex:1 0 100%;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;scroll-snap-type:x proximity;padding:.1rem .25rem;margin:0 -.25rem}.tabs::-webkit-scrollbar{display:none}.tabs a{flex:0 0 auto;white-space:nowrap;scroll-snap-align:start}.filter-bar input[type=search],.filter-bar select,.filters select{font-size:16px}.dashboard-grid,.two-col,.drawer-sub-grid{grid-template-columns:minmax(0,1fr)}.status-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.measured-list,.rel-list{grid-template-columns:minmax(0,1fr)}.nav-divider{display:none}}
 @media(max-width:44rem){.chart-scroll .flow-svg{min-width:600px}}
 @media(max-width:36rem){.checks-grid,.norm-stats{grid-template-columns:minmax(0,1fr)}table{font-size:.86rem}th,td{padding:.42rem .45rem}}
@@ -506,7 +507,7 @@ def _mailbox_picker(labels, selected: str) -> str:
     active_lbl = selected.capitalize() if is_filtered else all_lbl
     btn_cls = 'nav-picker-btn is-filtered' if is_filtered else 'nav-picker-btn'
     items = [
-        f'<a href="/mailbox-scope?mailbox=all"{"" if is_filtered else " aria-current=\"true\""}>'
+        f'<a href="/mailbox-scope?mailbox="{"" if is_filtered else " aria-current=\"true\""}>'
         f'<span class="picker-label">{escape(all_lbl)}</span></a>'
     ]
     for lbl in sorted_labels:

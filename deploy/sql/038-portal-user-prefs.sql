@@ -5,7 +5,7 @@
 -- or secrets.
 --
 -- Least-privilege boundaries:
---   * `dokimasia_cards` (Portal): SELECT, INSERT, UPDATE, DELETE on dokimasia.portal_user_prefs.
+--   * `dokimasia_cards` (Portal): SELECT, INSERT, UPDATE on dokimasia.portal_user_prefs.
 --   * `dokimasia_backup`: SELECT on dokimasia.portal_user_prefs.
 --   * `PUBLIC`, `dokimasia_worker`, `dokimasia_ops`, `dokimasia_monitor`: zero privileges.
 --
@@ -33,7 +33,8 @@ REVOKE ALL ON TABLE dokimasia.portal_user_prefs FROM PUBLIC;
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dokimasia_cards') THEN
-        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE dokimasia.portal_user_prefs TO dokimasia_cards;
+        REVOKE DELETE ON TABLE dokimasia.portal_user_prefs FROM dokimasia_cards;
+        GRANT SELECT, INSERT, UPDATE ON TABLE dokimasia.portal_user_prefs TO dokimasia_cards;
     END IF;
 
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dokimasia_backup') THEN

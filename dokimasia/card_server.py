@@ -911,44 +911,18 @@ class CardHandler(BaseHTTPRequestHandler):
                         dest = candidate
         return dest
 
-    def _portal_set_language(self, query: str):
-        params = dict(urllib.parse.parse_qsl(query, keep_blank_values=False))
-        raw_lang = (params.get('lang') or '').strip().lower()
-        lang = next((s for s in i18n.SUPPORTED if s == raw_lang), i18n.active_language())
-        if isinstance(self.server, CardHTTPServer) and self.server.decision_access is not None:
-            _provider, principal = self._authenticate(self.server.decision_access)
-            if principal is not None:
-                self._save_user_pref(principal, language=lang)
-        dest = self._safe_same_origin_referer(default='/')
-        secure_attr = '; Secure' if _portal_secure() else ''
-        cookie = f'mg_lang={lang}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{secure_attr}'
-        return self._respond(303, '', headers=(('Location', dest), ('Set-Cookie', cookie)))
+    def _same_origin_nav_ok(self) -> bool:
+        """Verify same-origin navigation via Fetch Metadata and strict same-origin Referer."""
+        sfs = (self.headers.get('Sec-Fetch-Site') or '').strip().lower()
+        if sfs and sfs != 'same-origin':
+            return False
+        return bool(self._safe_same_origin_referer(default=''))
 
-    def _portal_set_mailbox_scope(self, query: str):
-        server = self.server
-        if not isinstance(server, CardHTTPServer) or server.decision_access is None:
-            return self._respond(404, '')
-        acl = server.decision_access
-        provider, principal = self._authenticate(acl)
-        if principal is None:
-            if provider is not None and provider.allows_login_page:
-                return self._respond(303, '', headers=(('Location', '/login'),))
-            return self._respond(401, '')
-        labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
-        if not labels:
-            return self._respond(404, '')
-        try:
-            pairs = urllib.parse.parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
-        except ValueError:
-            return self._respond(404, '')
-        params = dict(pairs)
-        if len(pairs) != len(params) or set(params) - {'mailbox'}:
-            return self._respond(404, '')
-        raw_mb = (params.get('mailbox') or '').strip()
-        if raw_mb in ('', 'all'):
-            target = ''
-        elif len(labels) > 1 and raw_mb in labels:
+    def _apply_mailbox_scope(self, provider, principal, labels, raw_mb: str):
+        if len(labels) > 1 and raw_mb in labels:
             target = raw_mb
+        elif raw_mb == '' or (raw_mb == 'all' and 'all' not in labels):
+            target = ''
         else:
             return self._respond(404, '')
         self._save_user_pref(principal, selected_mailbox=target)
@@ -974,6 +948,94 @@ class CardHandler(BaseHTTPRequestHandler):
         else:
             cookie = f'mg_mailbox=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}'
         return self._respond(303, '', headers=(('Location', dest), ('Set-Cookie', cookie)))
+
+    def _portal_set_language(self, query: str):
+        params = dict(urllib.parse.parse_qsl(query, keep_blank_values=False))
+        raw_lang = (params.get('lang') or '').strip().lower()
+        valid_lang = raw_lang in i18n.SUPPORTED
+        lang = next((s for s in i18n.SUPPORTED if s == raw_lang), i18n.active_language())
+        provider = None
+        if isinstance(self.server, CardHTTPServer) and self.server.decision_access is not None:
+            provider = self._auth_provider(self.server.decision_access)
+            if valid_lang and self._same_origin_nav_ok():
+                provider, principal = self._authenticate(self.server.decision_access)
+                if principal is not None:
+                    self._save_user_pref(principal, language=lang)
+        dest = self._safe_same_origin_referer(default='/')
+        secure = self._cookie_secure(provider) if provider is not None else _portal_secure()
+        secure_attr = '; Secure' if secure else ''
+        cookie = f'mg_lang={lang}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{secure_attr}'
+        return self._respond(303, '', headers=(('Location', dest), ('Set-Cookie', cookie)))
+
+    def _portal_set_language_post(self):
+        if not self._origin_ok(allow_missing=False):
+            return self._respond(403, '')
+        pairs = self._bounded_form(2)
+        if pairs is None:
+            return self._respond(400, '')
+        params = dict(pairs)
+        if len(pairs) != len(params) or set(params) != {'lang'}:
+            return self._respond(400, '')
+        raw_lang = (params.get('lang') or '').strip().lower()
+        if raw_lang not in i18n.SUPPORTED:
+            return self._respond(400, '')
+        provider = None
+        if isinstance(self.server, CardHTTPServer) and self.server.decision_access is not None:
+            provider, principal = self._authenticate(self.server.decision_access)
+            if principal is not None:
+                self._save_user_pref(principal, language=raw_lang)
+        dest = self._safe_same_origin_referer(default='/')
+        secure = self._cookie_secure(provider) if provider is not None else _portal_secure()
+        secure_attr = '; Secure' if secure else ''
+        cookie = f'mg_lang={raw_lang}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{secure_attr}'
+        return self._respond(303, '', headers=(('Location', dest), ('Set-Cookie', cookie)))
+
+    def _portal_set_mailbox_scope(self, query: str):
+        server = self.server
+        if not isinstance(server, CardHTTPServer) or server.decision_access is None:
+            return self._respond(404, '')
+        if not self._same_origin_nav_ok():
+            return self._respond(403, '')
+        acl = server.decision_access
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            if provider is not None and provider.allows_login_page:
+                return self._respond(303, '', headers=(('Location', '/login'),))
+            return self._respond(401, '')
+        labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+        if not labels:
+            return self._respond(404, '')
+        try:
+            pairs = urllib.parse.parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
+        except ValueError:
+            return self._respond(404, '')
+        params = dict(pairs)
+        if len(pairs) != len(params) or set(params) != {'mailbox'}:
+            return self._respond(404, '')
+        return self._apply_mailbox_scope(provider, principal, labels, (params.get('mailbox') or '').strip())
+
+    def _portal_set_mailbox_scope_post(self):
+        server = self.server
+        if not isinstance(server, CardHTTPServer) or server.decision_access is None:
+            return self._respond(404, '')
+        if not self._origin_ok(allow_missing=False):
+            return self._respond(403, '')
+        acl = server.decision_access
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            if provider is not None and provider.allows_login_page:
+                return self._respond(303, '', headers=(('Location', '/login'),))
+            return self._respond(401, '')
+        labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+        if not labels:
+            return self._respond(404, '')
+        pairs = self._bounded_form(2)
+        if pairs is None:
+            return self._respond(400, '')
+        params = dict(pairs)
+        if len(pairs) != len(params) or set(params) != {'mailbox'}:
+            return self._respond(400, '')
+        return self._apply_mailbox_scope(provider, principal, labels, (params.get('mailbox') or '').strip())
 
     def do_GET(self):
         with i18n.use_language(self._request_language()):
@@ -1063,6 +1125,10 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._portal_login_post()
         if path == '/logout':
             return self._portal_logout_post()
+        if path == '/language':
+            return self._portal_set_language_post()
+        if path == '/mailbox-scope':
+            return self._portal_set_mailbox_scope_post()
         if self._retired(path):
             return
         match = re.fullmatch(r'/decisions/([1-9][0-9]{0,18})/answer', self.path)

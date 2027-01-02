@@ -29,11 +29,13 @@ class DashboardRefreshOfflineTests(unittest.TestCase):
         for forbidden in ('role="menu"', 'role="menuitem"', 'aria-haspopup'):
             self.assertNotIn(forbidden, multi_nav)
 
-        # Operator mailbox picker shown for multi-mailbox, hidden for single-mailbox
+        # Operator mailbox picker shown for multi-mailbox, hidden for single-mailbox (zero <form> in header)
         self.assertIn('popovertarget="mailbox-popover"', multi_nav)
         self.assertIn('class="nav-picker-btn is-filtered"', multi_nav)
-        self.assertIn('/mailbox-scope?mailbox=all', multi_nav)
+        self.assertIn('/mailbox-scope?mailbox=', multi_nav)
         self.assertIn('/mailbox-scope?mailbox=child1', multi_nav)
+        self.assertIn('/language?lang=fr', multi_nav)
+        self.assertNotIn('<form', multi_nav)
         self.assertNotIn('popovertarget="mailbox-popover"', single_nav)
 
         # Anchor positioning is gated with @supports and has an explicit @supports not fallback
@@ -92,8 +94,9 @@ class DashboardRefreshOfflineTests(unittest.TestCase):
             },
             'decisions_30d': {'total': 6, 'valid': 2, 'scam': 2, 'other': 2},
             'investigator': {
-                'by_outcome_7d': {'soft_clear': 2},
+                'by_outcome_7d': {},
                 'by_outcome_30d': {'soft_clear': 4, 'keep_human': 5, 'upgrade': 1},
+                'total_7d': 0, 'cleared_7d': 0, 'upgraded_7d': 0, 'rate_7d_pct': 0.0,
                 'total_30d': 10, 'cleared_30d': 4, 'upgraded_30d': 1, 'rate_30d_pct': 40,
             },
             'sent_watch': {'totals_30d': {'total': 0}, 'status': [], 'recent_alerts': []},
@@ -107,6 +110,8 @@ class DashboardRefreshOfflineTests(unittest.TestCase):
             healthy_html = portal_pages.statistics(base_data, ['robin', 'child1'], '')
             degraded = dict(base_data, feeds=[{'feed': 'openphish', 'status': 'error', 'item_count': 0, 'synced_at': None}])
             degraded_html = portal_pages.statistics(degraded, ['robin', 'child1'], '')
+            # Regression check: 7d view with empty by_outcome_7d MUST NOT leak 30d outcomes!
+            html_7d = portal_pages.statistics(dict(base_data, period_days=7, flow={}), ['robin', 'child1'], '', period_days=7)
 
         self.assertNotIn('style="', healthy_html)
         # Flow and daily activity come before secondary operational drawers
@@ -118,6 +123,10 @@ class DashboardRefreshOfflineTests(unittest.TestCase):
         # Healthy feeds drawer is closed; degraded feeds drawer auto-opens
         self.assertIn('<details class="panel-drawer" id="feeds">', healthy_html)
         self.assertIn('<details class="panel-drawer" open id="feeds">', degraded_html)
+        # 7d view with zero 7d runs must show empty investigator state, not 30d's outcome table rows
+        self.assertIn('No investigator runs recorded', html_7d)
+        self.assertNotIn('badge-ok">Auto-cleared', html_7d)
+        self.assertNotIn('Human review', html_7d)
 
     def test_learning_layout_order_and_smart_folding(self):
         base_data = {
@@ -199,6 +208,14 @@ class DashboardRefreshPgTests(thttp.DecisionFixture, unittest.TestCase):
         res = conn.getresponse()
         return res.status, res.getheaders(), res.read().decode('utf-8')
 
+    def post_form(self, path, body, *, origin=thttp.P0_ORIGIN, referer=None, principal=ROBIN):
+        hdrs = {'Content-Type': 'application/x-www-form-urlencoded'}
+        if origin is not None:
+            hdrs['Origin'] = origin
+        if referer is not None:
+            hdrs['Referer'] = referer
+        return self.raw_request(path, method='POST', body=body, headers=hdrs, principal=principal)
+
     request = thttp.DecisionHTTP.request
     add_mail = thttp.DecisionHTTP.add_mail
     form = thttp.DecisionHTTP.form
@@ -209,20 +226,51 @@ class DashboardRefreshPgTests(thttp.DecisionFixture, unittest.TestCase):
         with self.admin.cursor() as cur:
             cur.execute(sql_path.read_text(encoding='utf-8'))
             cur.execute(sql_path.read_text(encoding='utf-8'))
-            cur.execute("SELECT has_table_privilege('dokimasia_cards', 'dokimasia.portal_user_prefs', 'SELECT')")
-            self.assertEqual(cur.fetchone(), (True,))
-            cur.execute("SELECT has_table_privilege('dokimasia_cards', 'dokimasia.portal_user_prefs', 'INSERT')")
-            self.assertEqual(cur.fetchone(), (True,))
-            cur.execute("SELECT has_table_privilege('dokimasia_cards', 'dokimasia.portal_user_prefs', 'UPDATE')")
-            self.assertEqual(cur.fetchone(), (True,))
+            for priv, expected in (('SELECT', True), ('INSERT', True), ('UPDATE', True), ('DELETE', False)):
+                cur.execute(
+                    "SELECT has_table_privilege('dokimasia_cards', 'dokimasia.portal_user_prefs', %s)",
+                    (priv,),
+                )
+                self.assertEqual(cur.fetchone(), (expected,), f'dokimasia_cards {priv}')
             cur.execute("SELECT has_table_privilege('public', 'dokimasia.portal_user_prefs', 'SELECT')")
             self.assertEqual(cur.fetchone(), (False,))
+            for role, want in (
+                ('dokimasia_backup', True),
+                ('dokimasia_worker', False),
+                ('dokimasia_ops', False),
+                ('dokimasia_monitor', False),
+            ):
+                cur.execute("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = %s)", (role,))
+                if cur.fetchone()[0]:
+                    cur.execute(
+                        "SELECT has_table_privilege(%s, 'dokimasia.portal_user_prefs', 'SELECT')",
+                        (role,),
+                    )
+                    self.assertEqual(cur.fetchone(), (want,), f'{role} SELECT')
         self.admin.commit()
 
     def test_language_persists_in_db_across_cookieless_sessions(self):
+        # Cross-site / missing Origin POST is rejected (403); invalid lang POST rejected (400)
+        self.assertEqual(self.post_form('/language', 'lang=fr', origin=None)[0], 403)
+        self.assertEqual(self.post_form('/language', 'lang=fr', origin='https://evil.example')[0], 403)
+        self.assertEqual(self.post_form('/language', 'lang=zz')[0], 400)
+
+        # Cross-site / missing-Referer GET /language does NOT mutate DB
+        self.assertEqual(self.raw_request('/language?lang=fr')[0], 303)
+        self.assertEqual(
+            self.raw_request(
+                '/language?lang=fr',
+                headers={'Sec-Fetch-Site': 'cross-site', 'Referer': 'https://cards.example/'},
+            )[0],
+            303,
+        )
+        _, _, body_after_xsite = self.raw_request('/')
+        self.assertNotIn('<html lang="fr">', body_after_xsite)
+
+        # Valid same-origin GET click from inside portal persists to PostgreSQL + sets cookie
         status, headers, _ = self.raw_request(
             '/language?lang=fr',
-            headers={'Referer': 'https://cards.example/?weergave=statistiek'},
+            headers={'Sec-Fetch-Site': 'same-origin', 'Referer': 'https://cards.example/?weergave=statistiek'},
         )
         self.assertEqual(status, 303)
         hdr_dict = dict(headers)
@@ -235,13 +283,20 @@ class DashboardRefreshPgTests(thttp.DecisionFixture, unittest.TestCase):
         self.assertIn('<html lang="fr">', body2)
         self.assertIn('Statistiques', body2)
 
+        # Invalid lang on same-origin GET does NOT overwrite persisted French in DB
+        self.raw_request(
+            '/language?lang=bogus',
+            headers={'Sec-Fetch-Site': 'same-origin', 'Referer': 'https://cards.example/'},
+        )
+        self.assertIn('<html lang="fr">', self.raw_request('/')[2])
+
         # Different user (PARTNER) is unaffected by ROBIN's language preference
         status_p, _, body_p = self.raw_request('/', principal=PARTNER)
         self.assertEqual(status_p, 200)
         self.assertNotIn('<html lang="fr">', body_p)
 
-        # Switching to German updates DB
-        status3, _, _ = self.raw_request('/language?lang=de')
+        # Switching to German via Origin-verified POST also updates DB
+        status3, _, _ = self.post_form('/language', 'lang=de')
         self.assertEqual(status3, 303)
         status4, _, body4 = self.raw_request('/')
         self.assertEqual(status4, 200)
@@ -259,10 +314,29 @@ class DashboardRefreshPgTests(thttp.DecisionFixture, unittest.TestCase):
             )
         self.admin.commit()
 
-        # Select child1 via /mailbox-scope from Statistics view (clean redirect without redundant ?mailbox= param)
+        # CSRF guards: missing Referer, cross-site/none Sec-Fetch-Site GET, and cross-origin POST ALL rejected (403)
+        self.assertEqual(self.raw_request('/mailbox-scope?mailbox=child1')[0], 403)
+        self.assertEqual(
+            self.raw_request(
+                '/mailbox-scope?mailbox=child1',
+                headers={'Sec-Fetch-Site': 'cross-site', 'Referer': 'https://cards.example/'},
+            )[0],
+            403,
+        )
+        self.assertEqual(
+            self.raw_request(
+                '/mailbox-scope?mailbox=child1',
+                headers={'Sec-Fetch-Site': 'none', 'Referer': 'https://cards.example/'},
+            )[0],
+            403,
+        )
+        self.assertEqual(self.post_form('/mailbox-scope', 'mailbox=child1', origin=None)[0], 403)
+        self.assertEqual(self.post_form('/mailbox-scope', 'mailbox=child1', origin='https://evil.example')[0], 403)
+
+        # Select child1 via same-origin GET click from Statistics view
         status, headers, _ = self.raw_request(
             '/mailbox-scope?mailbox=child1',
-            headers={'Referer': 'https://cards.example/?weergave=statistiek&periode=7d'},
+            headers={'Sec-Fetch-Site': 'same-origin', 'Referer': 'https://cards.example/?weergave=statistiek&periode=7d'},
         )
         self.assertEqual(status, 303)
         hdr_dict = dict(headers)
@@ -290,13 +364,16 @@ class DashboardRefreshPgTests(thttp.DecisionFixture, unittest.TestCase):
         self.assertNotIn('Child2 only mail', stream_html)
 
         # Unauthorized mailbox is rejected with 404
-        bad_code, _, _ = self.raw_request('/mailbox-scope?mailbox=partner')
+        bad_code, _, _ = self.raw_request(
+            '/mailbox-scope?mailbox=partner',
+            headers={'Sec-Fetch-Site': 'same-origin', 'Referer': 'https://cards.example/'},
+        )
         self.assertEqual(bad_code, 404)
 
-        # Clearing back to "all" overrides even a stale mg_mailbox=child1 cookie
+        # Clearing back to "All mailboxes" (mailbox=) overrides even a stale mg_mailbox=child1 cookie
         clr_code, clr_headers, _ = self.raw_request(
-            '/mailbox-scope?mailbox=all',
-            headers={'Referer': 'https://cards.example/?weergave=mailstroom&mailbox=child1'},
+            '/mailbox-scope?mailbox=',
+            headers={'Sec-Fetch-Site': 'same-origin', 'Referer': 'https://cards.example/?weergave=mailstroom&mailbox=child1'},
         )
         self.assertEqual(clr_code, 303)
         self.assertEqual(dict(clr_headers)['Location'], '/?weergave=mailstroom')
@@ -320,8 +397,8 @@ class DashboardRefreshPgTests(thttp.DecisionFixture, unittest.TestCase):
         d2 = self.add_mail('child1@example.com', uid=802, subject='TEST Second decision', mid='<d2@example.test>')
         d_other = self.add_mail('child2@example.com', uid=803, subject='TEST Other mailbox', mid='<d3@example.test>')
 
-        # Persist scope to child1 so next-open stays inside child1
-        self.assertEqual(self.raw_request('/mailbox-scope?mailbox=child1')[0], 303)
+        # Persist scope to child1 via Origin-verified POST so next-open stays inside child1
+        self.assertEqual(self.post_form('/mailbox-scope', 'mailbox=child1')[0], 303)
 
         # Answer d1 -> receipt points to d2 (1 left) and Back to open decisions
         status, headers, _ = self.submit(d1, *self.form(d1, 'review_self')[:2])
