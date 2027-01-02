@@ -18,15 +18,18 @@ from .relation_projection import NAMES as RELATION_LABELS
 from .signals import credible_vt_count
 
 _SHOW_STATUS: ContextVar[bool] = ContextVar('dokimasia_portal_show_status', default=False)
+_PORTAL_LABELS: ContextVar[tuple[str, ...]] = ContextVar('dokimasia_portal_labels', default=())
 
 
 @contextmanager
-def use_portal_context(*, show_status: bool = False):
-    tok = _SHOW_STATUS.set(bool(show_status))
+def use_portal_context(*, show_status: bool = False, labels=()):
+    tok_status = _SHOW_STATUS.set(bool(show_status))
+    tok_labels = _PORTAL_LABELS.set(tuple(sorted(labels)) if labels else ())
     try:
         yield
     finally:
-        _SHOW_STATUS.reset(tok)
+        _PORTAL_LABELS.reset(tok_labels)
+        _SHOW_STATUS.reset(tok_status)
 
 
 KINDS = {'mail': 'Mailbeslissing', 'research': 'Afgerond onderzoek'}
@@ -38,55 +41,92 @@ PORTAL_CSS_PATH = '/portal.css'
 STYLE_LINK = f'<link rel="stylesheet" href="{PORTAL_CSS_PATH}">'
 
 STYLE = '''\
-:root{color-scheme:light dark;--bg:#f5f7fb;--surface:#ffffff;--surface-2:#f8fafd;--border:#d4dde8;--border-strong:#aebcd0;--text:#162234;--muted:#4d5f78;--accent:#165293;--accent-hover:#0f3e73;--accent-soft:#e8f1fc;--ok-bg:#e3f5ea;--ok-fg:#12562f;--warn-bg:#fff4d6;--warn-fg:#7c4d00;--risk-bg:#fde8e8;--risk-fg:#961a1a;--info-bg:#e7f0fb;--info-fg:#144985;--shadow:0 1px 3px #0f1b2d0d,0 4px 14px #0f1b2d08}
-@media(prefers-color-scheme:dark){:root{--bg:#0e1520;--surface:#152030;--surface-2:#1b283b;--border:#2b3b52;--border-strong:#435875;--text:#eaf0f8;--muted:#9fb0c7;--accent:#5ca3f0;--accent-hover:#7bb6f5;--accent-soft:#19304d;--ok-bg:#143625;--ok-fg:#8be3ae;--warn-bg:#3b2d0e;--warn-fg:#f6cb6a;--risk-bg:#3f181c;--risk-fg:#f79a9a;--info-bg:#162f4d;--info-fg:#8fc2ff;--shadow:0 2px 10px #00000040}}
+:root{color-scheme:light dark;--bg:#f4f7fb;--surface:#ffffff;--surface-2:#f7f9fc;--surface-elev:#ffffff;--border:#d6e0eb;--border-strong:#aebdd0;--text:#132032;--muted:#4d5f78;--accent:#165293;--accent-hover:#0f3e73;--accent-soft:#e8f1fc;--ok-bg:#e3f5ea;--ok-fg:#12562f;--warn-bg:#fff4d6;--warn-fg:#7c4d00;--risk-bg:#fde8e8;--risk-fg:#961a1a;--info-bg:#e7f0fb;--info-fg:#144985;--shadow:0 1px 2px #0f1b2d0a,0 4px 16px #0f1b2d0a;--shadow-lg:0 8px 28px #0f1b2d1f,0 2px 6px #0f1b2d10}
+@media(prefers-color-scheme:dark){:root{--bg:#0d141f;--surface:#141f2f;--surface-2:#1a273a;--surface-elev:#182538;--border:#293950;--border-strong:#435875;--text:#ebf1f9;--muted:#9cb0c9;--accent:#5ca3f0;--accent-hover:#7bb6f5;--accent-soft:#19314e;--ok-bg:#143625;--ok-fg:#8be3ae;--warn-bg:#3b2d0e;--warn-fg:#f6cb6a;--risk-bg:#3f181c;--risk-fg:#f79a9a;--info-bg:#162f4d;--info-fg:#8fc2ff;--shadow:0 1px 3px #00000038,0 6px 18px #00000030;--shadow-lg:0 12px 32px #00000066,0 2px 8px #00000040}}
 *{box-sizing:border-box}
 html{scroll-padding-top:calc(5.5rem + env(safe-area-inset-top))}
 [id]{scroll-margin-top:calc(5.5rem + env(safe-area-inset-top))}
-body{font:15.5px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);margin:0}
-main{max-width:48rem;margin:auto;padding:1.25rem max(1rem,env(safe-area-inset-right)) calc(3.5rem + env(safe-area-inset-bottom)) max(1rem,env(safe-area-inset-left));overflow-wrap:anywhere}
-main.wide{max-width:76rem}
-h1{font-size:1.65rem;line-height:1.2;margin:.35rem 0 1rem;letter-spacing:-.015em}
-h2{font-size:1.15rem;line-height:1.3;margin:0 0 .65rem}
-h3{font-size:1rem;margin:1rem 0 .45rem}
+body{font:15.5px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);margin:0;-webkit-font-smoothing:antialiased}
+main{max-width:48rem;margin:auto;padding:1.35rem max(1rem,env(safe-area-inset-right)) calc(3.5rem + env(safe-area-inset-bottom)) max(1rem,env(safe-area-inset-left));overflow-wrap:anywhere}
+main.wide{max-width:78rem}
+h1{font-size:1.7rem;font-weight:780;line-height:1.2;margin:.3rem 0 1.05rem;letter-spacing:-.02em}
+h2{font-size:1.14rem;font-weight:730;line-height:1.3;margin:0 0 .65rem;letter-spacing:-.01em}
+h3{font-size:1rem;font-weight:700;margin:1rem 0 .45rem}
 nav ul,ol{padding-left:1.4rem}
 a,button,summary,input,select{touch-action:manipulation}
 a{color:var(--accent);text-underline-offset:.16em}
 a:hover{color:var(--accent-hover)}
 :focus-visible{outline:3px solid #d97706;outline-offset:2px}
-.portal-nav{background:var(--surface);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:10;padding-top:env(safe-area-inset-top)}
-.portal-nav nav{max-width:76rem;margin:auto;padding:.55rem max(1rem,env(safe-area-inset-right)) .55rem max(1rem,env(safe-area-inset-left));display:flex;flex-direction:column;gap:.35rem}
-.nav-bar{display:flex;align-items:center;justify-content:space-between;gap:.75rem 1.25rem;flex-wrap:wrap}
-.brand{font-weight:800;font-size:1.05rem;letter-spacing:-.02em;color:var(--text);text-decoration:none;display:inline-flex;align-items:center;gap:.45rem}
-.brand-dot{width:.65rem;height:.65rem;border-radius:999px;background:var(--accent);display:inline-block}
-.tabs,nav.mail-filter,.filters,.trail,.filter-bar,.pill-group{display:flex;align-items:center;gap:.35rem .55rem;flex-wrap:wrap}
-.tabs a{display:inline-flex;align-items:center;min-height:40px;padding:.3rem .75rem;border-radius:.5rem;text-decoration:none;color:var(--muted);font-weight:600;font-size:.94rem;transition:background-color .14s ease,color .14s ease}
+.portal-nav{background:color-mix(in srgb,var(--surface) 92%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:10;padding-top:env(safe-area-inset-top);box-shadow:0 1px 4px #0f1b2d08}
+.portal-nav nav{max-width:82rem;margin:auto;padding:.45rem max(1rem,env(safe-area-inset-right)) .45rem max(1rem,env(safe-area-inset-left));display:flex;flex-direction:column;gap:.35rem}
+.nav-bar{display:flex;align-items:center;justify-content:space-between;gap:.45rem .7rem;flex-wrap:wrap}
+.brand{font-weight:800;font-size:1rem;letter-spacing:-.025em;color:var(--text);text-decoration:none;display:inline-flex;align-items:center;gap:.4rem;flex-shrink:0}
+.brand-dot{width:.58rem;height:.58rem;border-radius:999px;background:var(--accent);display:inline-block}
+.tabs,nav.mail-filter,.filters,.trail,.filter-bar,.pill-group{display:flex;align-items:center;gap:.24rem .35rem;flex-wrap:wrap}
+.tabs{flex:1 1 auto;justify-content:flex-start}
+.tabs a{display:inline-flex;align-items:center;min-height:36px;padding:.24rem .58rem;border-radius:.55rem;text-decoration:none;color:var(--muted);font-weight:600;font-size:.89rem;white-space:nowrap;transition:background-color .14s ease,color .14s ease}
 .tabs a:hover{background:var(--surface-2);color:var(--text)}
 .tabs a[aria-current]{background:var(--accent-soft);color:var(--accent);font-weight:700}
-.nav-divider{width:1px;height:1.35rem;background:var(--border);margin:0 .15rem;align-self:center;flex-shrink:0}
+.nav-divider{width:1px;height:1.2rem;background:var(--border);margin:0 .08rem;align-self:center;flex-shrink:0}
+.nav-tools{display:inline-flex;align-items:center;gap:.4rem;flex-shrink:0}
+.nav-picker{position:relative;display:inline-flex;align-items:center}
+.nav-picker-btn{display:inline-flex;align-items:center;gap:.34rem;min-height:35px;padding:.2rem .55rem;border:1px solid var(--border);border-radius:.55rem;background:var(--surface-2);color:var(--text);font:inherit;font-size:.82rem;font-weight:650;cursor:pointer;white-space:nowrap;transition:background-color .14s ease,border-color .14s ease,color .14s ease}
+.nav-picker-btn:hover{border-color:var(--border-strong);background:var(--surface)}
+.nav-picker-btn.is-filtered{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.picker-ico{width:1rem;height:1rem;flex-shrink:0;opacity:.82}
+.picker-caret{font-size:.72rem;opacity:.7;margin-inline-start:.05rem}
+.nav-popover{padding:.35rem;border:1px solid var(--border);border-radius:.75rem;background:var(--surface-elev);color:var(--text);box-shadow:var(--shadow-lg);min-width:11.5rem;max-width:min(18rem,calc(100dvw - 2rem));max-height:min(22rem,calc(100dvh - 5rem));overflow:auto}
+.nav-popover:popover-open{display:flex;flex-direction:column;gap:.12rem}
+.nav-popover form{margin:0}
+.nav-popover a,.nav-popover button{display:flex;align-items:center;justify-content:space-between;gap:.75rem;width:100%;min-height:38px;padding:.38rem .68rem;border:0;border-radius:.48rem;background:transparent;text-decoration:none;color:var(--text);font:inherit;font-size:.89rem;font-weight:550;text-align:left;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.nav-popover a:hover,.nav-popover button:hover{background:var(--surface-2);color:var(--text)}
+.nav-popover a[aria-current],.nav-popover button[aria-current]{background:var(--accent-soft);color:var(--accent);font-weight:700}
+.nav-popover a[aria-current] .picker-label::before,.nav-popover button[aria-current] .picker-label::before{content:"✓ ";font-weight:800}
+.picker-code{font-size:.74rem;font-weight:700;letter-spacing:.03em;color:var(--muted);padding:.05rem .32rem;border-radius:.3rem;background:var(--surface-2)}
+.nav-popover a[aria-current] .picker-code,.nav-popover button[aria-current] .picker-code{background:var(--accent);color:#fff}
+@supports(position-area:block-end){.nav-popover{inset:auto;margin:0;margin-block-start:.35rem;position-area:block-end span-inline-start;position-try-fallbacks:flip-block,flip-inline,flip-block flip-inline}}
+@supports not (position-area:block-end){.nav-popover{position:fixed;inset-block-start:calc(3.6rem + env(safe-area-inset-top));inset-inline-end:max(1rem,env(safe-area-inset-right));inset-inline-start:auto;inset-block-end:auto;margin:0}}
 .jump-nav{display:flex;align-items:center;flex-wrap:wrap;gap:.35rem .45rem;margin:.25rem 0 1rem}
 .jump-nav a{display:inline-flex;align-items:center;min-height:34px;padding:.2rem .72rem;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);text-decoration:none;font-size:.85rem;font-weight:600;transition:background-color .14s ease,border-color .14s ease,color .14s ease}
 .jump-nav a:hover{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
-.section-group-head{font-size:.82rem;font-weight:750;text-transform:uppercase;letter-spacing:.045em;color:var(--muted);margin:1.35rem 0 .45rem .15rem;display:flex;align-items:center;gap:.5rem}
+.section-group-head{font-size:.8rem;font-weight:760;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:1.5rem 0 .5rem .15rem;display:flex;align-items:center;gap:.5rem}
 nav.mail-filter{margin:0 0 1rem;padding:.3rem;background:var(--surface);border:1px solid var(--border);border-radius:.65rem;width:fit-content;max-width:100%}
 nav.mail-filter a{display:inline-flex;align-items:center;min-height:36px;padding:.25rem .75rem;border-radius:.45rem;text-decoration:none;color:var(--muted);font-weight:600;font-size:.9rem;transition:background-color .14s ease,color .14s ease}
 nav.mail-filter a[aria-current]{background:var(--accent);color:#fff}
-.trail{gap:0 .4rem;margin:0;font-size:.88rem;color:var(--muted)}
+.trail{gap:0 .4rem;margin:0;font-size:.86rem;color:var(--muted)}
 .trail a{padding:0;min-height:auto;min-width:auto}
+.page-back-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.5rem .75rem;margin:0 0 .9rem}
+.page-back-bar.is-bottom{margin:1.25rem 0 0;padding-top:.85rem;border-top:1px solid var(--border)}
+.back-btn{display:inline-flex;align-items:center;gap:.35rem;min-height:38px;padding:.32rem .8rem;border-radius:.55rem;border:1px solid var(--border-strong);background:var(--surface);color:var(--text);text-decoration:none;font-size:.89rem;font-weight:650;transition:background-color .14s ease,border-color .14s ease,color .14s ease}
+.back-btn:hover{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.step-nav{display:inline-flex;align-items:center;gap:.4rem;flex-wrap:wrap}
+.step-btn{display:inline-flex;align-items:center;gap:.3rem;min-height:38px;padding:.32rem .72rem;border-radius:.55rem;border:1px solid var(--border);background:var(--surface);color:var(--text);text-decoration:none;font-size:.86rem;font-weight:600;transition:background-color .14s ease,border-color .14s ease,color .14s ease}
+.step-btn:hover{background:var(--surface-2);border-color:var(--accent);color:var(--accent)}
+.step-btn.is-disabled{opacity:.45;pointer-events:none}
+.outcome-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem;margin:-.2rem 0 1rem}
+.outcome-done-note{font-size:.88rem;font-weight:650;color:var(--ok-fg);display:inline-flex;align-items:center;gap:.35rem}
+.chart-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
+.period-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.6rem 1rem;margin:0 0 .85rem}
+.period-bar .jump-nav{margin:0}
+.period-toggle{display:inline-flex;align-items:center;gap:.2rem;padding:.24rem;background:var(--surface);border:1px solid var(--border);border-radius:.65rem}
+.period-toggle a{display:inline-flex;align-items:center;min-height:34px;padding:.2rem .75rem;border-radius:.45rem;text-decoration:none;color:var(--muted);font-size:.87rem;font-weight:650;transition:background-color .14s ease,color .14s ease}
+.period-toggle a:hover{background:var(--surface-2);color:var(--text)}
+.period-toggle a[aria-current]{background:var(--accent);color:#fff}
 .tap,summary,select,.filters button,.filter-bar button,.filter-bar input[type=search]{display:inline-flex;align-items:center;min-height:40px;padding:.35rem .7rem;font:inherit;border-radius:.45rem}
 summary{display:list-item;cursor:pointer;font-weight:600}
-.filter-bar{margin:0 0 1rem;padding:.75rem;background:var(--surface);border:1px solid var(--border);border-radius:.75rem;gap:.6rem}
+.filter-bar{margin:0 0 1rem;padding:.75rem;background:var(--surface);border:1px solid var(--border);border-radius:.8rem;gap:.6rem;box-shadow:var(--shadow)}
 .filter-bar input[type=search],.filter-bar select,.filters select{border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text);min-width:10rem;max-width:100%}
+.filter-bar input[type=search]{flex:1 1 16.5rem;min-width:15.5rem}
 .filter-bar button,.filters button{border:1px solid var(--accent);background:var(--accent);color:#fff;font-weight:650;cursor:pointer}
-.pill-group a{display:inline-flex;align-items:center;min-height:34px;padding:.2rem .65rem;border-radius:999px;border:1px solid var(--border);background:var(--surface-2);color:var(--muted);text-decoration:none;font-size:.86rem;font-weight:600;transition:background-color .14s ease,border-color .14s ease,color .14s ease}
+.pill-group a{display:inline-flex;align-items:center;min-height:34px;padding:.2rem .68rem;border-radius:999px;border:1px solid var(--border);background:var(--surface-2);color:var(--muted);text-decoration:none;font-size:.86rem;font-weight:600;transition:background-color .14s ease,border-color .14s ease,color .14s ease}
 .pill-group a:hover{border-color:var(--accent);color:var(--text)}
 .pill-group a[aria-current]{background:var(--accent);border-color:var(--accent);color:#fff}
-.panel{background:var(--surface);border:1px solid var(--border);border-radius:.85rem;padding:1.05rem 1.15rem;margin:.8rem 0;box-shadow:var(--shadow)}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:.9rem;padding:1.1rem 1.2rem;margin:.85rem 0;box-shadow:var(--shadow)}
 .panel.recommended{border-color:var(--accent);border-width:2px;background:var(--accent-soft)}
-.action{display:block;width:100%;padding:.7rem .95rem;text-align:left;background:var(--accent);color:#fff;border:2px solid transparent;border-radius:.5rem;font:inherit;font-weight:650;cursor:pointer;text-decoration:none;transition:background-color .14s ease}
+.action{display:block;width:100%;padding:.7rem .95rem;text-align:left;background:var(--accent);color:#fff;border:2px solid transparent;border-radius:.55rem;font:inherit;font-weight:650;cursor:pointer;text-decoration:none;transition:background-color .14s ease}
 .action:hover{background:var(--accent-hover);color:#fff}
 dt{font-weight:650;color:var(--muted)} dd{margin:0 0 .55rem} .evidence{white-space:pre-wrap}
-dialog{width:min(27rem,calc(100% - 2rem));max-height:calc(100% - 2rem);padding:1.25rem;border:1px solid var(--border-strong);border-radius:.85rem;background:var(--surface);color:var(--text);overflow:auto;overflow-wrap:anywhere;box-shadow:0 16px 40px #00000040}
+dialog{width:min(27rem,calc(100% - 2rem));max-height:calc(100% - 2rem);padding:1.25rem;border:1px solid var(--border-strong);border-radius:.9rem;background:var(--surface);color:var(--text);overflow:auto;overflow-wrap:anywhere;box-shadow:0 16px 40px #00000040}
 dialog::backdrop{background:#0b1320a6}
 dialog h2,.outcome h2{margin:0}
 .dialog-actions{display:flex;gap:.75rem;flex-wrap:wrap;margin-top:1rem}
@@ -94,10 +134,10 @@ dialog h2,.outcome h2{margin:0}
 .dialog-cancel{background:var(--surface);color:var(--accent);border-color:var(--accent)}
 .outcome{background:var(--accent-soft);border:1px solid var(--accent);border-inline-start:.4rem solid var(--accent)}
 .outcome p{margin:.35rem 0 0}
-.status-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.75rem;margin:.75rem 0 1rem}
-.status-tile{display:flex;flex-direction:column;gap:.2rem;margin:0;text-decoration:none;color:var(--text);transition:border-color .14s ease,background-color .14s ease}
-.status-tile strong{font-size:.88rem;color:var(--muted);font-weight:650}
-a.status-tile:hover{border-color:var(--accent)}
+.status-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.8rem;margin:.75rem 0 1.05rem}
+.status-tile{display:flex;flex-direction:column;gap:.22rem;margin:0;text-decoration:none;color:var(--text);transition:border-color .14s ease,background-color .14s ease,transform .14s ease}
+.status-tile strong{font-size:.86rem;color:var(--muted);font-weight:650}
+a.status-tile:hover{border-color:var(--accent);transform:translateY(-1px)}
 .status-tile.is-alert{border-color:#d97706;border-inline-start:.4rem solid #d97706;background:var(--warn-bg)}
 .status-tile.is-alert .metric{color:var(--warn-fg)}
 .norm-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(8.5rem,1fr));gap:.45rem;margin:.55rem 0}
@@ -107,12 +147,28 @@ a.status-tile:hover{border-color:var(--accent)}
 .norm-stat-sub{font-size:.78rem;color:var(--muted)}
 details.card-details{margin-top:.6rem;border-top:1px solid var(--border);padding-top:.4rem}
 details.card-details>summary{display:inline-flex;align-items:center;gap:.35rem;min-height:34px;padding:.2rem 0;font-size:.88rem;color:var(--accent)}
-details.panel-drawer{background:var(--surface);border:1px solid var(--border);border-radius:.85rem;margin:.8rem 0;box-shadow:var(--shadow)}
-details.panel-drawer>summary{display:flex;align-items:center;justify-content:space-between;gap:.75rem;width:100%;padding:.85rem 1.15rem;min-height:44px;cursor:pointer;font-weight:700;font-size:1.02rem;list-style:none}
+details.panel-drawer{background:var(--surface);border:1px solid var(--border);border-radius:.85rem;margin:.7rem 0;box-shadow:var(--shadow)}
+details.panel-drawer>summary{display:flex;align-items:center;gap:.55rem;width:100%;padding:.85rem 1.15rem;min-height:46px;cursor:pointer;font-weight:700;font-size:1rem;list-style:none;border-radius:.85rem;transition:background-color .14s ease}
+details.panel-drawer>summary:hover{background:var(--surface-2)}
 details.panel-drawer>summary::-webkit-details-marker{display:none}
-details.panel-drawer>summary::after{content:"▸";color:var(--muted);font-size:.85rem;transition:transform .15s ease}
-details.panel-drawer[open]>summary::after{transform:rotate(90deg)}
-.panel-drawer-body{padding:.75rem 1.15rem 1.05rem;border-top:1px solid var(--border);content-visibility:auto;contain-intrinsic-size:auto 160px}
+details.panel-drawer>summary::before{content:"▸";color:var(--muted);font-size:.88rem;flex-shrink:0;display:inline-block}
+details.panel-drawer[open]>summary::before{rotate:90deg}
+details.panel-drawer>summary .drawer-meta{margin-inline-start:auto;font-size:.82rem;font-weight:600;color:var(--muted);display:inline-flex;align-items:center;gap:.35rem}
+details.panel-drawer::details-content{interpolate-size:allow-keywords;overflow:clip;contain:layout}
+details.panel-drawer:not([open])::details-content{block-size:0}
+@media(prefers-reduced-motion:no-preference){details.panel-drawer>summary::before{transition:rotate .18s ease}details.panel-drawer::details-content{transition:block-size .24s ease,content-visibility .24s ease;transition-behavior:allow-discrete}}
+.panel-drawer-body{padding:.85rem 1.15rem 1.1rem;border-top:1px solid var(--border);content-visibility:auto;contain-intrinsic-size:auto 160px}
+.flow-svg,.trend-svg{display:block;width:100%;height:auto;max-width:100%}
+.chart-legend{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem 1rem;margin:.55rem 0 .25rem;font-size:.83rem;color:var(--muted)}
+.legend-item{display:inline-flex;align-items:center;gap:.35rem}
+.legend-dot{width:.68rem;height:.68rem;border-radius:3px;display:inline-block;flex-shrink:0}
+.legend-dot.is-safe{background:var(--ok-fg)}
+.legend-dot.is-review{background:var(--warn-fg)}
+.legend-dot.is-risk{background:var(--risk-fg)}
+.legend-dot.is-accent{background:var(--accent)}
+.legend-dot.is-muted{background:var(--border-strong)}
+.chart-table-details{margin-top:.65rem;border-top:1px solid var(--border);padding-top:.45rem}
+.chart-table-details>summary{display:inline-flex;align-items:center;gap:.35rem;min-height:34px;padding:.15rem 0;font-size:.86rem;color:var(--accent);font-weight:650}
 .diagnostics-runs,.diagnostics-stages{padding-inline-start:1.55rem}
 .diagnostics-runs>li+li{margin-top:.7rem}
 .diagnostics-stages{margin:.35rem 0}
@@ -123,7 +179,7 @@ details.panel-drawer[open]>summary::after{transform:rotate(90deg)}
 .diagnostics-event-facts{display:block}
 details.row-details{flex-basis:100%;margin-top:.2rem}
 details.row-details>summary{display:inline-flex;align-items:center;gap:.35rem;min-height:32px;padding:.15rem 0;font-size:.85rem;color:var(--accent);font-weight:600}
-.metric{font-size:1.85rem;font-weight:800;line-height:1.15;font-variant-numeric:tabular-nums;color:var(--text)}
+.metric{font-size:1.85rem;font-weight:800;line-height:1.15;font-variant-numeric:tabular-nums;color:var(--text);letter-spacing:-.02em}
 .dashboard-grid{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:0 1rem}
 .two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 1rem}
 .rows{padding:0;list-style:none;margin:.2rem 0}.rows li+li,.rows article+article{border-top:1px solid var(--border)}
@@ -136,8 +192,8 @@ a.row bdi{color:var(--accent)}
 .row-meta,small,.muted{font-size:.86rem;color:var(--muted)}.trend{display:block;width:100%;height:auto}
 .table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
 table{width:100%;border-collapse:collapse;font-size:.92rem}
-th{text-align:left;color:var(--muted);font-weight:650;border-bottom:2px solid var(--border);padding:.45rem .55rem;white-space:nowrap}
-td{padding:.5rem .55rem;border-bottom:1px solid var(--border);vertical-align:top;font-variant-numeric:tabular-nums}
+th{text-align:left;color:var(--muted);font-weight:650;border-bottom:2px solid var(--border);padding:.48rem .55rem;white-space:nowrap}
+td{padding:.52rem .55rem;border-bottom:1px solid var(--border);vertical-align:top;font-variant-numeric:tabular-nums}
 .checks{display:inline-flex;align-items:center;min-height:40px;gap:.35rem}
 .checks input{width:1.25rem;height:1.25rem}
 .measured{border-inline-start:.4rem solid var(--accent);background:var(--surface-2)}
@@ -162,10 +218,10 @@ td{padding:.5rem .55rem;border-bottom:1px solid var(--border);vertical-align:top
 .catchup-check{display:flex;align-items:center;gap:.45rem;font-size:.86rem;flex-basis:100%;margin:.15rem 0;color:var(--text)}
 .catchup-check input{width:1.1rem;height:1.1rem}
 .catchup-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.55rem;align-items:center}
-.catchup-btn{display:inline-flex;align-items:center;justify-content:center;min-height:38px;padding:.45rem .85rem;border-radius:.48rem;border:1px solid var(--accent);background:var(--accent);color:#fff;font:inherit;font-weight:650;cursor:pointer;text-decoration:none}
+.catchup-btn{display:inline-flex;align-items:center;justify-content:center;gap:.35rem;min-height:38px;padding:.45rem .9rem;border-radius:.52rem;border:1px solid var(--accent);background:var(--accent);color:#fff;font:inherit;font-size:.9rem;font-weight:650;cursor:pointer;text-decoration:none;transition:background-color .14s ease,border-color .14s ease,color .14s ease}
 .catchup-btn:hover{background:var(--accent-hover);color:#fff}
 .catchup-btn.secondary{background:var(--surface);color:var(--text);border-color:var(--border-strong)}
-.catchup-btn.secondary:hover{background:var(--surface-2);color:var(--text)}
+.catchup-btn.secondary:hover{background:var(--surface-2);border-color:var(--accent);color:var(--accent)}
 .bar-track{height:.55rem;background:var(--border);border-radius:999px;overflow:hidden;min-width:5rem}
 .bar-fill{height:100%;background:var(--accent);border-radius:999px}
 .bar-fill.ok{background:#1d8348}.bar-fill.warn{background:#d97706}.bar-fill.risk{background:#c0392b}
@@ -189,12 +245,8 @@ td{padding:.5rem .55rem;border-bottom:1px solid var(--border);vertical-align:top
 .write-policy-controls{display:inline-flex;align-items:center;gap:.45rem;flex-wrap:wrap}
 .harness-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem 1rem;border-inline-start:.4rem solid var(--accent);background:var(--surface-2)}
 .harness-strip-items{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem .85rem}
-.lang-switch{display:inline-flex;align-items:center;gap:.2rem;padding:.15rem;border:1px solid var(--border);border-radius:.45rem;background:var(--surface-2)}
-.lang-switch a{display:inline-flex;align-items:center;justify-content:center;min-height:30px;padding:.1rem .45rem;border-radius:.32rem;text-decoration:none;font-size:.78rem;font-weight:700;color:var(--muted)}
-.lang-switch a:hover{color:var(--text)}
-.lang-switch a[aria-current]{background:var(--accent);color:#fff}
 .brand-ver{font-size:.74rem;font-weight:700;padding:.08rem .42rem;border-radius:999px;background:var(--surface-2);border:1px solid var(--border);color:var(--muted);letter-spacing:0}
-.portal-footer{max-width:76rem;margin:0 auto;padding:.75rem max(1rem,env(safe-area-inset-right)) calc(2rem + env(safe-area-inset-bottom)) max(1rem,env(safe-area-inset-left));display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;font-size:.82rem;color:var(--muted);border-top:1px solid var(--border)}
+.portal-footer{max-width:78rem;margin:0 auto;padding:.75rem max(1rem,env(safe-area-inset-right)) calc(2rem + env(safe-area-inset-bottom)) max(1rem,env(safe-area-inset-left));display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;font-size:.82rem;color:var(--muted);border-top:1px solid var(--border)}
 .portal-footer a{color:var(--muted);text-decoration:none}
 .portal-footer a:hover{color:var(--accent);text-decoration:underline}
 .case-header{margin:-.25rem 0 .85rem;display:flex;flex-direction:column;gap:.4rem}
@@ -227,10 +279,11 @@ td{padding:.5rem .55rem;border-bottom:1px solid var(--border);vertical-align:top
 .audit-section{margin-top:1.35rem}
 .audit-heading{font-size:.8rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:0 0 .45rem .15rem}
 details.audit-drawer{background:var(--surface);border:1px solid var(--border);border-radius:.75rem;margin:.55rem 0;box-shadow:var(--shadow)}
-details.audit-drawer>summary{display:flex;align-items:center;justify-content:space-between;gap:.75rem;width:100%;padding:.7rem 1rem;min-height:44px;cursor:pointer;font-weight:650;font-size:.94rem;list-style:none}
+details.audit-drawer>summary{display:flex;align-items:center;gap:.55rem;width:100%;padding:.7rem 1rem;min-height:44px;cursor:pointer;font-weight:650;font-size:.94rem;list-style:none}
 details.audit-drawer>summary::-webkit-details-marker{display:none}
-details.audit-drawer>summary::after{content:"▸";color:var(--muted);font-size:.85rem;transition:transform .15s ease}
-details.audit-drawer[open]>summary::after{transform:rotate(90deg)}
+details.audit-drawer>summary::before{content:"▸";color:var(--muted);font-size:.85rem;flex-shrink:0}
+details.audit-drawer[open]>summary::before{rotate:90deg}
+@media(prefers-reduced-motion:no-preference){details.audit-drawer>summary::before{transition:rotate .18s ease}}
 .audit-body{padding:.75rem 1rem .95rem;border-top:1px solid var(--border);font-size:.9rem;display:flex;flex-direction:column;gap:.65rem}
 .audit-body p,.audit-body ul{margin:0}
 .audit-body ul{padding-left:1.25rem;display:flex;flex-direction:column;gap:.3rem}
@@ -290,10 +343,15 @@ progress.catchup-bar::-moz-progress-bar{background:var(--accent);border-radius:9
 .mt-md{margin-top:.6rem}
 .compact-list{margin:.35rem 0 0 1.1rem}
 .metric-badge{font-size:1.1rem;padding:.35rem 0}
-@media(pointer:coarse){.tabs a,nav.mail-filter a,.sub-tabs a,.pill-group a,.jump-nav a,.lang-switch a,.btn-sm,.tap,.filter-bar button,.filters button,.filter-bar select,.filter-bar input[type=search],.checks,.flag-filter-reset,.dialog-actions button{min-height:44px}.lang-switch a{padding:.15rem .55rem}}
-@media(max-width:54rem){html{scroll-padding-top:calc(6.5rem + env(safe-area-inset-top))}[id]{scroll-margin-top:calc(6.5rem + env(safe-area-inset-top))}.nav-bar{gap:.45rem .75rem}.tabs{order:3;flex:1 0 100%;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;scroll-snap-type:x proximity;padding:.1rem .25rem;margin:0 -.25rem}.tabs::-webkit-scrollbar{display:none}.tabs a{flex:0 0 auto;white-space:nowrap;scroll-snap-align:start}.filter-bar input[type=search],.filter-bar select,.filters select{font-size:16px}.dashboard-grid,.two-col{grid-template-columns:minmax(0,1fr)}.status-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.measured-list,.rel-list{grid-template-columns:minmax(0,1fr)}.nav-divider{display:none}}
+.drawer-sub-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}
+.drawer-sub-block h3{margin-top:0}
+.approval-empty-list{display:flex;flex-wrap:wrap;gap:.45rem .75rem;margin:.35rem 0 0;padding:0;list-style:none}
+.approval-empty-list li{font-size:.88rem;color:var(--muted)}
+@media(pointer:coarse){.tabs a,nav.mail-filter a,.sub-tabs a,.pill-group a,.jump-nav a,.nav-picker-btn,.nav-popover a,.nav-popover button,.back-btn,.step-btn,.period-toggle a,.btn-sm,.tap,.filter-bar button,.filters button,.filter-bar select,.filter-bar input[type=search],.checks,.flag-filter-reset,.dialog-actions button{min-height:44px}}
+@media(max-width:54rem){html{scroll-padding-top:calc(6.5rem + env(safe-area-inset-top))}[id]{scroll-margin-top:calc(6.5rem + env(safe-area-inset-top))}.nav-bar{gap:.45rem .75rem}.tabs{order:3;flex:1 0 100%;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;scroll-snap-type:x proximity;padding:.1rem .25rem;margin:0 -.25rem}.tabs::-webkit-scrollbar{display:none}.tabs a{flex:0 0 auto;white-space:nowrap;scroll-snap-align:start}.filter-bar input[type=search],.filter-bar select,.filters select{font-size:16px}.dashboard-grid,.two-col,.drawer-sub-grid{grid-template-columns:minmax(0,1fr)}.status-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.measured-list,.rel-list{grid-template-columns:minmax(0,1fr)}.nav-divider{display:none}}
+@media(max-width:44rem){.chart-scroll .flow-svg{min-width:600px}}
 @media(max-width:36rem){.checks-grid,.norm-stats{grid-template-columns:minmax(0,1fr)}table{font-size:.86rem}th,td{padding:.42rem .45rem}}
-@media(max-width:28rem){.nav-bar{gap:.35rem .45rem}.brand{font-size:.96rem;gap:.35rem}.status-tile{padding:.75rem}.row bdi{flex-basis:100%}}
+@media(max-width:28rem){.nav-bar{gap:.35rem .45rem}.brand{font-size:.96rem;gap:.35rem}.status-tile{padding:.75rem}.row bdi{flex-basis:100%}.nav-picker-btn{padding:.2rem .5rem;font-size:.8rem}}
 '''
 TIMEZONE = ZoneInfo('Europe/Amsterdam')
 CONFIRM_SCRIPT_PATH = '/decisions/confirm-choice.js'
@@ -306,10 +364,24 @@ def _version_string() -> str:
     return raw if raw.startswith('v') else f'v{raw}'
 
 
-def page(title, content, *, confirm_script=False, diagnostics_script=False, wide=False, selected='', research=False, active_tab='', trail=None, show_status=None):
+def page(
+    title,
+    content,
+    *,
+    confirm_script=False,
+    diagnostics_script=False,
+    wide=False,
+    selected='',
+    research=False,
+    active_tab='',
+    trail=None,
+    show_status=None,
+    labels=None,
+):
     from . import i18n, portal_assets
     lang = i18n.active_language()
     status_visible = _SHOW_STATUS.get() if show_status is None else bool(show_status)
+    portal_labels = tuple(sorted(labels)) if labels is not None else _PORTAL_LABELS.get()
     script = (f'<script src="{CONFIRM_SCRIPT_PATH}" integrity="{CONFIRM_SCRIPT_HASH}" defer></script>'
               if confirm_script else '')
     main_class = ' class="wide"' if wide else ''
@@ -324,7 +396,8 @@ def page(title, content, *, confirm_script=False, diagnostics_script=False, wide
     return (f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8">'
             f'{portal_assets.APP_HEAD_META}'
             f'<title>{escape(title)} — Dokimasia</title>{STYLE_LINK}{script}</head><body>'
-            f'{_navigation(selected, active_tab=tab, trail=trail, show_status=status_visible)}<main{main_class}>'
+            f'{_navigation(selected, active_tab=tab, trail=trail, show_status=status_visible, labels=portal_labels)}'
+            f'<main{main_class}>'
             f'<h1>{escape(title)}</h1>{content}</main>{footer}'
             + (f'<script>{diagnostics_pages.COPY_SCRIPT}</script>' if diagnostics_script else '')
             + '</body></html>')
@@ -373,19 +446,88 @@ def _url(path='/', **params):
     return path + ('?' + escape(query) if query else '')
 
 
+_LANG_NATIVE_NAMES = {
+    'en': 'English',
+    'nl': 'Nederlands',
+    'de': 'Deutsch',
+    'fr': 'Français',
+}
+
+_GLOBE_ICO = (
+    '<svg class="picker-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" '
+    'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<circle cx="10" cy="10" r="7.5"/>'
+    '<path d="M2.8 10h14.4M10 2.5a11 11 0 0 1 0 15M10 2.5a11 11 0 0 0 0 15"/>'
+    '</svg>'
+)
+
+_MAILBOX_ICO = (
+    '<svg class="picker-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" '
+    'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<rect x="2.5" y="4.5" width="15" height="11" rx="2"/>'
+    '<path d="M3.2 5.5 10 10.5l6.8-5"/>'
+    '</svg>'
+)
+
+
 def _lang_switcher():
     from . import i18n
     active = i18n.active_language()
+    active_name = _LANG_NATIVE_NAMES.get(active, active.upper())
+    aria_lbl = i18n.t('lang.switch_aria')
     items = []
     for code in i18n.SUPPORTED:
         cur = ' aria-current="true"' if code == active else ''
         href = _url('/language', lang=code)
-        items.append(f'<a href="{href}"{cur}>{code.upper()}</a>')
-    return (f'<div class="lang-switch" role="group" aria-label="{escape(i18n.t("lang.switch_aria"))}">'
-            f'{"".join(items)}</div>')
+        native = _LANG_NATIVE_NAMES.get(code, code.upper())
+        items.append(
+            f'<a href="{href}"{cur}>'
+            f'<span class="picker-label">{escape(native)}</span>'
+            f'<span class="picker-code">{code.upper()}</span></a>'
+        )
+    return (
+        '<div class="nav-picker">'
+        f'<button type="button" class="nav-picker-btn" popovertarget="lang-popover" '
+        f'aria-label="{escape(aria_lbl)}: {escape(active_name)}">'
+        f'{_GLOBE_ICO}<span>{active.upper()}</span>'
+        '<span class="picker-caret" aria-hidden="true">▾</span></button>'
+        f'<div id="lang-popover" popover="auto" class="nav-popover" aria-label="{escape(aria_lbl)}">'
+        f'{"".join(items)}</div></div>'
+    )
 
 
-def _navigation(selected, *, active_tab='overview', trail=None, show_status=False):
+def _mailbox_picker(labels, selected: str) -> str:
+    from . import i18n
+    sorted_labels = tuple(sorted(labels)) if labels else ()
+    if len(sorted_labels) <= 1:
+        return ''
+    aria_lbl = i18n.t('nav.filter_mailbox')
+    all_lbl = i18n.t('nav.all_mailboxes')
+    is_filtered = bool(selected and selected in sorted_labels)
+    active_lbl = selected.capitalize() if is_filtered else all_lbl
+    btn_cls = 'nav-picker-btn is-filtered' if is_filtered else 'nav-picker-btn'
+    items = [
+        f'<a href="/mailbox-scope?mailbox="{"" if is_filtered else " aria-current=\"true\""}>'
+        f'<span class="picker-label">{escape(all_lbl)}</span></a>'
+    ]
+    for lbl in sorted_labels:
+        cur = ' aria-current="true"' if lbl == selected else ''
+        href = _url('/mailbox-scope', mailbox=lbl)
+        items.append(
+            f'<a href="{href}"{cur}><span class="picker-label">{escape(lbl.capitalize())}</span></a>'
+        )
+    return (
+        '<div class="nav-picker">'
+        f'<button type="button" class="{btn_cls}" popovertarget="mailbox-popover" '
+        f'aria-label="{escape(aria_lbl)}: {escape(active_lbl)}">'
+        f'{_MAILBOX_ICO}<span>{escape(active_lbl)}</span>'
+        '<span class="picker-caret" aria-hidden="true">▾</span></button>'
+        f'<div id="mailbox-popover" popover="auto" class="nav-popover" aria-label="{escape(aria_lbl)}">'
+        f'{"".join(items)}</div></div>'
+    )
+
+
+def _navigation(selected, *, active_tab='overview', trail=None, show_status=False, labels=()):
     from . import i18n
     overview = _url(mailbox=selected)
     stream = _url(weergave='mailstroom', mailbox=selected)
@@ -424,9 +566,10 @@ def _navigation(selected, *, active_tab='overview', trail=None, show_status=Fals
     if show_status:
         links.append(f'<a href="{status_href}"{cur if active_tab == "status" else ""}>{escape(lbl_status)}</a>')
     ver_pill = f'<span class="brand-ver">{escape(_version_string())}</span>'
+    tools = f'<div class="nav-tools">{_mailbox_picker(labels, selected)}{_lang_switcher()}</div>'
     return (f'<header class="portal-nav"><nav aria-label="{escape(i18n.t("nav.aria"))}"><div class="nav-bar">'
             f'<a class="brand" href="{overview}"><span class="brand-dot" aria-hidden="true"></span>Dokimasia {ver_pill}</a>'
-            f'<div class="tabs">{"".join(links)}</div>{_lang_switcher()}</div>{crumb}</nav></header>')
+            f'<div class="tabs">{"".join(links)}</div>{tools}</div>{crumb}</nav></header>')
 
 
 def investigations_header(
@@ -437,7 +580,7 @@ def investigations_header(
     pending_iban: int = 0,
     mailbox_href_fn=None,
 ) -> str:
-    """Render shared segmented switcher, mailbox pills, and explainer for the Investigations hub."""
+    """Render shared segmented switcher and explainer for the Investigations hub."""
     from . import i18n
     ai_href = _url('/', weergave='onderzocht', mailbox=selected)
     iban_href = _url('/', weergave='onderzocht', tab='iban', mailbox=selected)
@@ -459,17 +602,9 @@ def investigations_header(
         f'<nav class="sub-tabs" aria-label="{escape(i18n.t("portal.investigations.subtabs_aria"))}">'
         f'{"".join(sub_links)}</nav>'
     )
-    mb_nav = ''
-    if len(labels) > 1:
-        href_fn = mailbox_href_fn or (lambda k: _url('/', weergave='onderzocht', mailbox=k))
-        mb_links = []
-        for key, text in [('', i18n.t('nav.all_mailboxes')), *((k, k.capitalize()) for k in sorted(labels))]:
-            cur = ' aria-current="true"' if key == selected else ''
-            mb_links.append(f'<a href="{href_fn(key)}"{cur}>{escape(text)}</a>')
-        mb_nav = f'<nav class="mail-filter" aria-label="{escape(i18n.t("nav.filter_mailbox"))}">{"".join(mb_links)}</nav>'
     sub_key = f'portal.investigations.sub.{active_subtab}'
     subtitle = f'<p class="hub-subtitle">{escape(i18n.t(sub_key))}</p>'
-    return f'<div class="hub-controls">{sub_nav}{mb_nav}</div>{subtitle}'
+    return f'<div class="hub-controls">{sub_nav}</div>{subtitle}'
 
 
 def _trail(context, child, default):
@@ -1307,12 +1442,6 @@ def inbox(rows, recent, labels, selected, running, stats, *, auto_update=None,
           can_manage_catchup: bool = False, csrf_token: str = '', notice: str = ''):
     from . import i18n
     content = []
-    if len(labels) > 1:
-        links = []
-        for key, text in [('', i18n.t('nav.all_mailboxes')), *((k, k.capitalize()) for k in sorted(labels))]:
-            current = ' aria-current="true"' if key == selected else ''
-            links.append(f'<a href="{_url(mailbox=key)}"{current}>{escape(text)}</a>')
-        content.append(f'<nav class="mail-filter" aria-label="{escape(i18n.t("nav.filter_mailbox"))}">{"".join(links)}</nav>')
     harness = stats.get('agent_harness') or {}
     from . import portal_pages as _portal_pages
     fl_banner = _portal_pages.flood_banner(harness.get('flood_status') or ())
@@ -1375,7 +1504,7 @@ def inbox(rows, recent, labels, selected, running, stats, *, auto_update=None,
                     _section('receipts', escape(i18n.t('decisions.section.receipts')), receipts), '</div><div>',
                     _section('trend', escape(i18n.t('decisions.section.trend')), _trend(days), action_html=flags_action),
                     _section('mailboxes', escape(i18n.t('decisions.section.mailboxes')), activity_html), '</div></div>'])
-    return page(i18n.t('decisions.overview_title'), ''.join(content), wide=True, selected=selected)
+    return page(i18n.t('decisions.overview_title'), ''.join(content), wide=True, selected=selected, labels=labels)
 
 
 def _effect(d):
@@ -1494,7 +1623,35 @@ def _confirm_form(path, version, token, basis, choice, effect, heading, context)
             f'<p><a class="tap" href="{_url(path, **context)}">{escape(i18n.t("decisions.cancel"))}</a></p></section>')
 
 
-def _receipt(d, context, *, confirm=None, token=None):
+def _receipt_actions_html(context, *, next_open_id=None, open_remaining=None) -> str:
+    from . import i18n
+    mb = (context or {}).get('mailbox', '')
+    open_href = _url('/', mailbox=mb) + '#pending'
+    buttons: list[str] = []
+    if next_open_id:
+        rem = max(1, int(open_remaining or 1))
+        next_href = _url(f'/decisions/{int(next_open_id)}', mailbox=mb, **{'from': 'pending'})
+        buttons.append(
+            f'<a class="catchup-btn" href="{next_href}">'
+            f'{escape(i18n.t("decisions.receipt.next_open", n=rem))} →</a>'
+        )
+        buttons.append(
+            f'<a class="catchup-btn secondary" href="{open_href}">'
+            f'← {escape(i18n.t("decisions.receipt.back_to_open"))}</a>'
+        )
+    else:
+        if open_remaining == 0:
+            buttons.append(
+                f'<span class="outcome-done-note">✓ {escape(i18n.t("decisions.receipt.all_caught_up"))}</span>'
+            )
+        buttons.append(
+            f'<a class="catchup-btn secondary" href="{open_href}">'
+            f'← {escape(i18n.t("decisions.receipt.back_to_open"))}</a>'
+        )
+    return f'<div class="outcome-actions">{"".join(buttons)}</div>'
+
+
+def _receipt(d, context, *, confirm=None, token=None, next_open_id=None, open_remaining=None):
     from . import i18n
     choice = d['choice']
     button = receipt_label(d)
@@ -1505,6 +1662,7 @@ def _receipt(d, context, *, confirm=None, token=None):
     if d.get('sender'):
         meta_bits.append(f'{escape(i18n.t("decisions.from_label"))} <bdi><strong>{escape(d["sender"])}</strong></bdi>')
     meta_bits.append(f'{escape(i18n.t("decisions.to_label"))} <strong>{label(d["mailbox"])}</strong>')
+    actions_bar = _receipt_actions_html(context, next_open_id=next_open_id, open_remaining=open_remaining)
     if receipt is not None:
         manual = d.get('manual_actions') or {}
         path = f'/decisions/{d["id"]}'
@@ -1542,7 +1700,7 @@ def _receipt(d, context, *, confirm=None, token=None):
         return _decision_page(receipt_title,
             f'<section class="panel outcome"><h2>{escape(status)}</h2>'
             f'<p><strong>{escape(button or i18n.t("decisions.unknown_contract"))}</strong> — '
-            f'{escape(effect_txt)}</p></section>'
+            f'{escape(effect_txt)}</p></section>{actions_bar}'
             f'<div class="case-header"><p class="case-meta">{" · ".join(meta_bits)}</p></div>'
             + extras + body['top'] + body['audit'], context, receipt_title, default='receipts',
             diagnostics_script=body['diagnostics_script'])
@@ -1574,7 +1732,7 @@ def _receipt(d, context, *, confirm=None, token=None):
     body = _render_decision_sections(d, is_receipt=True)
     return _decision_page(receipt_title,
                 f'<section class="panel outcome"><h2>{escape(status)}</h2>'
-                f'<p><strong>{escape(button)}</strong> — {message.strip()}</p>{archive}</section>'
+                f'<p><strong>{escape(button)}</strong> — {message.strip()}</p>{archive}</section>{actions_bar}'
                 f'<div class="case-header"><p class="case-meta">{" · ".join(meta_bits)}</p></div>'
                 + body['top'] + body['audit'], context, receipt_title, default='receipts',
                 diagnostics_script=body['diagnostics_script'])
@@ -1616,6 +1774,7 @@ def investigations(rows, rules, labels, selected, rule, lowered, number, *, pend
             wide=True,
             selected=selected,
             research=True,
+            labels=labels,
         )
     filters = '<form class="filter-bar" action="/" method="get"><input type="hidden" name="onderzoek" value="1">'
     if selected:
@@ -1680,7 +1839,7 @@ def investigations(rows, rules, labels, selected, rule, lowered, number, *, pend
             f'<nav class="pager" aria-label="{escape(i18n.t("decisions.inv.pager_aria"))}">'
             + ''.join(pager) + '</nav>'
         )
-    return page(inv_title, ''.join(content), wide=True, selected=selected, research=True)
+    return page(inv_title, ''.join(content), wide=True, selected=selected, research=True, labels=labels)
 
 
 def _report(report):
@@ -2664,7 +2823,18 @@ def _measured_summary(d, *, include_verdict=True, include_gate=True):
     )
 
 
-def detail(d, *, may_answer, confirm=None, token=None, conflict=False, context=None, inv_notice=''):
+def detail(
+    d,
+    *,
+    may_answer,
+    confirm=None,
+    token=None,
+    conflict=False,
+    context=None,
+    inv_notice='',
+    next_open_id=None,
+    open_remaining=None,
+):
     from . import i18n
     context = context or {}
     ident, kind = d['id'], d['kind']
@@ -2673,7 +2843,14 @@ def detail(d, *, may_answer, confirm=None, token=None, conflict=False, context=N
     path = f'/decisions/{ident}'
     if d['status'] == 'answered':
         # The unchanged POST redirects to the canonical URL, without GET context.
-        return _receipt(d, context, confirm=confirm, token=token)
+        return _receipt(
+            d,
+            context,
+            confirm=confirm,
+            token=token,
+            next_open_id=next_open_id,
+            open_remaining=open_remaining,
+        )
     fallback = bool(token and confirm in bases)
     enhanced = bool(token and confirm is None and may_answer and not d['expired'] and d['source_current'])
     title = i18n.t('decisions.confirm_title') if fallback else ((d['subject'] or '').strip() or i18n.t('subject.empty'))
@@ -2681,6 +2858,18 @@ def detail(d, *, may_answer, confirm=None, token=None, conflict=False, context=N
         title = i18n.t('subject.unavailable')
 
     body = _render_decision_sections(d, is_receipt=False)
+
+    # Prominent back bar to open decisions / origin
+    parent_lbl, back_href, _ = _trail(context, '', 'pending')
+    back_text = (
+        i18n.t('decisions.receipt.back_to_open')
+        if context.get('from', 'pending') == 'pending'
+        else i18n.t('nav.back_to', parent=parent_lbl)
+    )
+    back_bar = (
+        f'<nav class="page-back-bar" aria-label="{escape(back_text)}">'
+        f'<a class="back-btn" href="{back_href}">← {escape(back_text)}</a></nav>'
+    )
 
     # Compact Header (subject is already in <h1> unless in confirm fallback mode)
     top_bar = []
@@ -2703,9 +2892,10 @@ def detail(d, *, may_answer, confirm=None, token=None, conflict=False, context=N
         f'<span>{case_short}</span>',
     ]
     content = [
+        back_bar,
         f'<div class="case-header">{top_bar_html}'
         f'<p class="case-meta">{" · ".join(line1)}</p>'
-        f'<p class="case-meta">{" · ".join(line2)}</p></div>'
+        f'<p class="case-meta">{" · ".join(line2)}</p></div>',
     ]
 
     if inv_notice == 'queued':

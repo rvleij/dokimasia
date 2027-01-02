@@ -158,6 +158,67 @@ def inbox(conn, labels, *, now=None, actor=None):
         )
 
 
+def next_open_decision(conn, labels, *, exclude_id: int | None = None, now=None) -> tuple[int | None, int]:
+    """Return (next_open_id, remaining_count) within ACL-scoped labels, matching inbox() visibility."""
+    scope = _instance.scope_addresses(labels)
+    if not scope:
+        return None, 0
+    with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        if now is None:
+            cur.execute('SELECT CURRENT_TIMESTAMP AS now')
+            now = cur.fetchone()['now']
+        cur.execute("SELECT to_regclass('decision_open_queue') AS queue")
+        if cur.fetchone()['queue']:
+            cur.execute('''SELECT id, mailbox, kind, published_at, deadline
+                           FROM decision_open_queue WHERE mailbox=ANY(%s) AND published_at <= %s
+                           ORDER BY published_at, id''', (scope, now))
+        else:
+            cur.execute('''SELECT id, mailbox, kind, published_at, deadline
+                           FROM decision d WHERE mailbox=ANY(%s) AND status='open'
+                             AND to_jsonb(d)->>'advice_for' IS NULL
+                             AND published_at <= %s
+                             AND deadline > %s
+                           ORDER BY published_at, id''', (scope, now, now))
+        pending = [r for r in cur.fetchall() if exclude_id is None or int(r['id']) != int(exclude_id)]
+        if not pending:
+            return None, 0
+        _subjects(cur, scope, pending)
+        cur.execute("SELECT to_regclass('decision_review_result') IS NOT NULL AS installed")
+        if cur.fetchone()['installed']:
+            cur.execute('''SELECT d.id, s.local_complete, s.canonical, s.binding_incomplete,
+                               array(SELECT a.state FROM decision_review_advice a WHERE a.id=d.id AND a.mailbox=d.mailbox LIMIT 2) AS states,
+                               EXISTS (SELECT FROM research_ready r WHERE d.kind='research' AND r.mailbox=d.mailbox
+                                     AND r.escalation_id::text=d.source_id AND r.version=d.source_version
+                                     AND NOT EXISTS (SELECT FROM research_ready n WHERE n.mailbox=r.mailbox
+                                               AND n.escalation_id=r.escalation_id AND n.version>r.version)) AS has_report
+                           FROM decision d LEFT JOIN decision_review_source s ON s.id=d.id AND s.mailbox=d.mailbox
+                           WHERE d.mailbox=ANY(%s) AND d.id=ANY(%s)''', (scope, [r['id'] for r in pending]))
+            progress = {r['id']: r for r in cur.fetchall()}
+            ready = []
+            for d in pending:
+                r = progress.get(d['id'])
+                if not r or r['canonical']:
+                    continue
+                states = r['states']
+                good = d['source_current'] and (
+                    r['has_report'] and not r['binding_incomplete']
+                    if d['kind'] == 'research'
+                    else len(states) <= 1
+                    and states not in (['queued'], ['withdrawn'])
+                    and (states == ['published'] or r['local_complete'])
+                )
+                if d.get('profile_source_key'):
+                    good = d['source_current']
+                if good:
+                    ready.append(d)
+            pending = ready
+        if not pending:
+            return None, 0
+        return int(pending[0]['id']), len(pending)
+
+
+
 def _subjects(cur, scope, rows):
     """Batch the same identity/digest checks as detail, without dossier/evidence fields."""
     if not rows:

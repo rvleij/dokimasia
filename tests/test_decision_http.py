@@ -121,7 +121,7 @@ class DecisionHTTP(DecisionFixture, unittest.TestCase):
                           FROM mail WHERE mailbox=%s AND uidvalidity=17 AND uid=%s""", (box, uid))
 
     def assert_portal_nav(self, body, overview, investigations=None, *, research=False, active_tab=None,
-                          selected='', crumb=None):
+                          selected='', crumb=None, labels=('child1', 'child2', 'robin')):
         tab = active_tab or ('investigations' if research else 'overview')
         mb_q = f'&amp;mailbox={selected}' if selected else ''
         stream = f'/?weergave=mailstroom{mb_q}'
@@ -135,14 +135,43 @@ class DecisionHTTP(DecisionFixture, unittest.TestCase):
                      f'<span aria-hidden="true">›</span><span>{child}</span></p>')
         current = ' aria-current="page"'
         inv_active = tab in ('onderzocht', 'investigations')
+        from dokimasia import decision_pages as _dp
+        mb_picker = ''
+        if len(labels) > 1:
+            is_filt = bool(selected and selected in labels)
+            active_lbl = selected.capitalize() if is_filt else 'Alle mailboxen'
+            btn_cls = 'nav-picker-btn is-filtered' if is_filt else 'nav-picker-btn'
+            mb_items = [
+                f'<a href="/mailbox-scope?mailbox="{"" if is_filt else " aria-current=\"true\""}>'
+                f'<span class="picker-label">Alle mailboxen</span></a>'
+            ]
+            for lbl in sorted(labels):
+                cur_a = ' aria-current="true"' if lbl == selected else ''
+                mb_items.append(
+                    f'<a href="/mailbox-scope?mailbox={lbl}"{cur_a}>'
+                    f'<span class="picker-label">{lbl.capitalize()}</span></a>'
+                )
+            mb_picker = (
+                '<div class="nav-picker">'
+                f'<button type="button" class="{btn_cls}" popovertarget="mailbox-popover" '
+                f'aria-label="Filter op mailbox: {active_lbl}">'
+                f'{_dp._MAILBOX_ICO}<span>{active_lbl}</span>'
+                '<span class="picker-caret" aria-hidden="true">▾</span></button>'
+                '<div id="mailbox-popover" popover="auto" class="nav-popover" aria-label="Filter op mailbox">'
+                f'{"".join(mb_items)}</div></div>'
+            )
         lang_switch = (
-            '<div class="lang-switch" role="group" aria-label="Taal">'
-            '<a href="/language?lang=en">EN</a>'
-            '<a href="/language?lang=nl" aria-current="true">NL</a>'
-            '<a href="/language?lang=de">DE</a>'
-            '<a href="/language?lang=fr">FR</a>'
-            '</div>'
+            '<div class="nav-picker">'
+            '<button type="button" class="nav-picker-btn" popovertarget="lang-popover" aria-label="Taal: Nederlands">'
+            f'{_dp._GLOBE_ICO}<span>NL</span><span class="picker-caret" aria-hidden="true">▾</span></button>'
+            '<div id="lang-popover" popover="auto" class="nav-popover" aria-label="Taal">'
+            '<a href="/language?lang=en"><span class="picker-label">English</span><span class="picker-code">EN</span></a>'
+            '<a href="/language?lang=nl" aria-current="true"><span class="picker-label">Nederlands</span><span class="picker-code">NL</span></a>'
+            '<a href="/language?lang=de"><span class="picker-label">Deutsch</span><span class="picker-code">DE</span></a>'
+            '<a href="/language?lang=fr"><span class="picker-label">Français</span><span class="picker-code">FR</span></a>'
+            '</div></div>'
         )
+        tools_html = f'<div class="nav-tools">{mb_picker}{lang_switch}</div>'
         import dokimasia as _mg
         ver_str = f'v{_mg.__version__}'
         status_href = f'/?weergave=status{mb_q}'
@@ -157,7 +186,7 @@ class DecisionHTTP(DecisionFixture, unittest.TestCase):
             f'<a href="{learning}"{current if tab == "leren" else ""}>Afzenders &amp; Leren</a>'
             f'<a href="{stats}"{current if tab == "statistiek" else ""}>Statistiek</a>'
             f'<a href="{status_href}"{current if tab == "status" else ""}>Status</a>'
-            f'</div>{lang_switch}</div>{trail}</nav></header>'
+            f'</div>{tools_html}</div>{trail}</nav></header>'
         )
         header, _, main = body.split('<body>', 1)[1].partition('<main')
         self.assertEqual(header, expected)
