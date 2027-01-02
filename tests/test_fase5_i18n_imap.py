@@ -205,7 +205,7 @@ class BilingualI18nTests(unittest.TestCase):
                     ["primary"], "",
                 )
                 self.assertIn("Statistics", stats_html)
-                self.assertIn("Verdict breakdown (last 7 days)", stats_html)
+                self.assertIn("Verdicts (last 30 days)", stats_html)
                 self.assertIn("Brand mismatch", stats_html)
 
                 handler = card_server.CardHandler.__new__(card_server.CardHandler)

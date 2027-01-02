@@ -635,9 +635,9 @@ class PortalV2ObservabilityTests(unittest.TestCase):
             "backfill": [{"mailbox": "robin@example.com", "folder": "INBOX", "status": "complete", "processed_n": 100, "skipped_n": 1, "target_days": 180}],
         }
         for lang, expected in (
-            ("en", ("#norms", "#infra-org", "User-initiated", "27%", "15m / 1h p95", "4.0 / 14.5", "flood ≥ 25/15m", "Freemail cold contact", "18%", "Recent email-bombing floods", "peak 62 / 15m", "Organization domain style profiles (1)", "11×")),
-            ("nl", ("#norms", "#infra-org", "Zelf gestart", "27%", "15m / 1u p95", "vloed ≥ 25/15m", "Freemail koud contact", "Recente e-mailvloedincidenten", "piek 62 / 15m", "Organisatiedomein-stijlprofielen (1)")),
-            ("de", ("#norms", "#infra-org", "Selbst gestartet", "27%", "15m / 1h p95", "Flut ≥ 25/15m", "Freemail-Erstkontakt", "Kürzliche E-Mail-Flutereignisse", "Spitze 62 / 15 Min.", "Organisationsdomain-Stilprofile (1)")),
+            ("en", ("#norms", "#secondary", "User-initiated", "27%", "15m / 1h p95", "4.0 / 14.5", "flood ≥ 25/15m", "Freemail cold contact", "18%", "Recent email-bombing floods", "peak 62 / 15m", "Organization domain style profiles (1)", "11×")),
+            ("nl", ("#norms", "#secondary", "Zelf gestart", "27%", "15m / 1u p95", "vloed ≥ 25/15m", "Freemail koud contact", "Recente e-mailvloedincidenten", "piek 62 / 15m", "Organisatiedomein-stijlprofielen (1)")),
+            ("de", ("#norms", "#secondary", "Selbst gestartet", "27%", "15m / 1h p95", "Flut ≥ 25/15m", "Freemail-Erstkontakt", "Kürzliche E-Mail-Flutereignisse", "Spitze 62 / 15 Min.", "Organisationsdomain-Stilprofile (1)")),
         ):
             with i18n.use_language(lang):
                 html = portal_pages.learning(data, ["robin"], "")
@@ -749,9 +749,9 @@ class PortalV2ObservabilityTests(unittest.TestCase):
             "conversation_summary": {"contacts_total": 10, "mature_two_way": 4, "style_active": 3, "maturity_counts": {}},
         }
         for lang, expected in (
-            ("en", ("Offline OCR (30d): 12 scanned (9 clean · 2 link hits · 1 lookalike hits)", "Recent email-bombing floods", "Mail &amp; decisions", "Agent harness &amp; profiles", "Signal detections across all mail (30 days) (1)")),
-            ("nl", ("Offline OCR (30d): 12 gescand (9 schoon · 2 linktreffers · 1 lookalike-treffers)", "Recente e-mailvloedincidenten", "Mail &amp; beslissingen")),
-            ("de", ("Offline-OCR (30T): 12 gescannt (9 unauffällig · 2 Link-Treffer · 1 Lookalike-Treffer)", "Kürzliche E-Mail-Flutereignisse", "E-Mails &amp; Entscheidungen")),
+            ("en", ("Offline OCR (30d): 12 scanned (9 clean · 2 link hits · 1 lookalike hits)", "Recent email-bombing floods", "Mail &amp; decision flow (last 30 days)", "Operational &amp; signal details", "Signal detections across all mail (30 days) (1)")),
+            ("nl", ("Offline OCR (30d): 12 gescand (9 schoon · 2 linktreffers · 1 lookalike-treffers)", "Recente e-mailvloedincidenten", "Mail- en beslissingsstroom (laatste 30 dagen)")),
+            ("de", ("Offline-OCR (30T): 12 gescannt (9 unauffällig · 2 Link-Treffer · 1 Lookalike-Treffer)", "Kürzliche E-Mail-Flutereignisse", "Mail- und Entscheidungsfluss (letzte 30 Tage)")),
         ):
             with i18n.use_language(lang):
                 html = portal_pages.statistics(stats_data, ["robin"], "")

@@ -808,7 +808,7 @@ class CardHandler(BaseHTTPRequestHandler):
             ),
         )
 
-    def _request_language(self) -> str | None:
+    def _cookie_value(self, name: str) -> str | None:
         raw_cookie = self.headers.get('Cookie') or ''
         if not raw_cookie:
             return None
@@ -818,18 +818,75 @@ class CardHandler(BaseHTTPRequestHandler):
             jar.load(raw_cookie)
         except Exception:
             return None
-        morsel = jar.get('mg_lang')
+        morsel = jar.get(name)
         if morsel is None:
             return None
-        val = (morsel.value or '').strip().lower()
+        return (morsel.value or '').strip()
+
+    def _request_language(self) -> str | None:
+        val = (self._cookie_value('mg_lang') or '').lower()
         return val if val in i18n.SUPPORTED else None
 
-    def _portal_set_language(self, query: str):
-        params = dict(urllib.parse.parse_qsl(query, keep_blank_values=False))
-        raw_lang = (params.get('lang') or '').strip().lower()
-        lang = next((s for s in i18n.SUPPORTED if s == raw_lang), i18n.active_language())
-        # Redirect safely back to same-origin relative Referer path or '/'
-        dest = '/'
+    def _request_mailbox_cookie(self) -> str | None:
+        val = self._cookie_value('mg_mailbox') or ''
+        if val and re.fullmatch(r'[A-Za-z0-9._-]{1,64}', val):
+            return val
+        return None
+
+    def _actor_id_for_principal(self, principal) -> str | None:
+        if principal is None:
+            return None
+        try:
+            keys = cards.resolve_portal_session_keys()
+            if not keys:
+                return None
+            return decisions.actor_for(principal, keys[0])
+        except Exception:
+            return None
+
+    def _load_user_prefs(self, principal, *, conn=None) -> dict[str, str | None]:
+        empty: dict[str, str | None] = {'language': None, 'selected_mailbox': None}
+        actor = self._actor_id_for_principal(principal)
+        if not actor:
+            return empty
+        if conn is not None:
+            return portal_read.get_user_prefs(conn, actor)
+        if not isinstance(self.server, CardHTTPServer):
+            return empty
+        local_conn = None
+        try:
+            local_conn = self.server.store_factory()
+            return portal_read.get_user_prefs(local_conn, actor)
+        except Exception:
+            return empty
+        finally:
+            if local_conn is not None:
+                try:
+                    local_conn.close()
+                except Exception:
+                    pass
+
+    def _save_user_pref(self, principal, *, language=portal_read._UNSET, selected_mailbox=portal_read._UNSET) -> bool:
+        actor = self._actor_id_for_principal(principal)
+        if not actor or not isinstance(self.server, CardHTTPServer):
+            return False
+        local_conn = None
+        try:
+            local_conn = self.server.store_factory()
+            return portal_read.set_user_pref(
+                local_conn, actor, language=language, selected_mailbox=selected_mailbox,
+            )
+        except Exception:
+            return False
+        finally:
+            if local_conn is not None:
+                try:
+                    local_conn.close()
+                except Exception:
+                    pass
+
+    def _safe_same_origin_referer(self, default: str = '/', *, exclude_paths=('/language', '/mailbox-scope')) -> str:
+        dest = default
         referer = (self.headers.get('Referer') or '').strip()
         if referer and '\\' not in referer and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in referer):
             try:
@@ -846,15 +903,139 @@ class CardHandler(BaseHTTPRequestHandler):
                     parsed.path.startswith('/')
                     and not parsed.path.startswith('//')
                     and '\\' not in parsed.path
-                    and parsed.path != '/language'
+                    and parsed.path not in exclude_paths
                 )
                 if same_origin and safe_path:
                     candidate = parsed.path + (f'?{parsed.query}' if parsed.query else '')
                     if not any(ord(c) < 0x20 or ord(c) == 0x7F for c in candidate):
                         dest = candidate
-        secure_attr = '; Secure' if _portal_secure() else ''
+        return dest
+
+    def _same_origin_nav_ok(self) -> bool:
+        """Verify same-origin navigation via Fetch Metadata and strict same-origin Referer."""
+        sfs = (self.headers.get('Sec-Fetch-Site') or '').strip().lower()
+        if sfs and sfs != 'same-origin':
+            return False
+        return bool(self._safe_same_origin_referer(default=''))
+
+    def _apply_mailbox_scope(self, provider, principal, labels, raw_mb: str):
+        if len(labels) > 1 and raw_mb in labels:
+            target = raw_mb
+        elif raw_mb == '' or (raw_mb == 'all' and 'all' not in labels):
+            target = ''
+        else:
+            return self._respond(404, '')
+        self._save_user_pref(principal, selected_mailbox=target)
+        raw_dest = self._safe_same_origin_referer(default='/')
+        parsed = urllib.parse.urlsplit(raw_dest)
+        if parsed.path.startswith('/decisions/') or parsed.path.startswith('/mailbox/'):
+            dest = '/'
+        else:
+            q_pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+            q_dict = dict(q_pairs)
+            if parsed.path == '/' and q_dict.get('weergave') == 'mail':
+                kept = [('weergave', 'mailstroom')]
+                for k in ('oordeel', 'q', 'toon'):
+                    if q_dict.get(k):
+                        kept.append((k, q_dict[k]))
+                dest = '/?' + urllib.parse.urlencode(kept)
+            else:
+                kept = [(k, v) for k, v in q_pairs if k not in ('mailbox', 'pagina') and v != '']
+                dest = parsed.path + (('?' + urllib.parse.urlencode(kept)) if kept else '')
+        secure_attr = '; Secure' if self._cookie_secure(provider) else ''
+        if target:
+            cookie = f'mg_mailbox={target}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{secure_attr}'
+        else:
+            cookie = f'mg_mailbox=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}'
+        return self._respond(303, '', headers=(('Location', dest), ('Set-Cookie', cookie)))
+
+    def _portal_set_language(self, query: str):
+        params = dict(urllib.parse.parse_qsl(query, keep_blank_values=False))
+        raw_lang = (params.get('lang') or '').strip().lower()
+        valid_lang = raw_lang in i18n.SUPPORTED
+        lang = next((s for s in i18n.SUPPORTED if s == raw_lang), i18n.active_language())
+        provider = None
+        if isinstance(self.server, CardHTTPServer) and self.server.decision_access is not None:
+            provider = self._auth_provider(self.server.decision_access)
+            if valid_lang and self._same_origin_nav_ok():
+                provider, principal = self._authenticate(self.server.decision_access)
+                if principal is not None:
+                    self._save_user_pref(principal, language=lang)
+        dest = self._safe_same_origin_referer(default='/')
+        secure = self._cookie_secure(provider) if provider is not None else _portal_secure()
+        secure_attr = '; Secure' if secure else ''
         cookie = f'mg_lang={lang}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{secure_attr}'
         return self._respond(303, '', headers=(('Location', dest), ('Set-Cookie', cookie)))
+
+    def _portal_set_language_post(self):
+        if not self._origin_ok(allow_missing=False):
+            return self._respond(403, '')
+        pairs = self._bounded_form(2)
+        if pairs is None:
+            return self._respond(400, '')
+        params = dict(pairs)
+        if len(pairs) != len(params) or set(params) != {'lang'}:
+            return self._respond(400, '')
+        raw_lang = (params.get('lang') or '').strip().lower()
+        if raw_lang not in i18n.SUPPORTED:
+            return self._respond(400, '')
+        provider = None
+        if isinstance(self.server, CardHTTPServer) and self.server.decision_access is not None:
+            provider, principal = self._authenticate(self.server.decision_access)
+            if principal is not None:
+                self._save_user_pref(principal, language=raw_lang)
+        dest = self._safe_same_origin_referer(default='/')
+        secure = self._cookie_secure(provider) if provider is not None else _portal_secure()
+        secure_attr = '; Secure' if secure else ''
+        cookie = f'mg_lang={raw_lang}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{secure_attr}'
+        return self._respond(303, '', headers=(('Location', dest), ('Set-Cookie', cookie)))
+
+    def _portal_set_mailbox_scope(self, query: str):
+        server = self.server
+        if not isinstance(server, CardHTTPServer) or server.decision_access is None:
+            return self._respond(404, '')
+        if not self._same_origin_nav_ok():
+            return self._respond(403, '')
+        acl = server.decision_access
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            if provider is not None and provider.allows_login_page:
+                return self._respond(303, '', headers=(('Location', '/login'),))
+            return self._respond(401, '')
+        labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+        if not labels:
+            return self._respond(404, '')
+        try:
+            pairs = urllib.parse.parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
+        except ValueError:
+            return self._respond(404, '')
+        params = dict(pairs)
+        if len(pairs) != len(params) or set(params) != {'mailbox'}:
+            return self._respond(404, '')
+        return self._apply_mailbox_scope(provider, principal, labels, (params.get('mailbox') or '').strip())
+
+    def _portal_set_mailbox_scope_post(self):
+        server = self.server
+        if not isinstance(server, CardHTTPServer) or server.decision_access is None:
+            return self._respond(404, '')
+        if not self._origin_ok(allow_missing=False):
+            return self._respond(403, '')
+        acl = server.decision_access
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            if provider is not None and provider.allows_login_page:
+                return self._respond(303, '', headers=(('Location', '/login'),))
+            return self._respond(401, '')
+        labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+        if not labels:
+            return self._respond(404, '')
+        pairs = self._bounded_form(2)
+        if pairs is None:
+            return self._respond(400, '')
+        params = dict(pairs)
+        if len(pairs) != len(params) or set(params) != {'mailbox'}:
+            return self._respond(400, '')
+        return self._apply_mailbox_scope(provider, principal, labels, (params.get('mailbox') or '').strip())
 
     def do_GET(self):
         with i18n.use_language(self._request_language()):
@@ -887,6 +1068,8 @@ class CardHandler(BaseHTTPRequestHandler):
             )
         if path == '/language':
             return self._portal_set_language(query)
+        if path == '/mailbox-scope':
+            return self._portal_set_mailbox_scope(query)
         if path == '/login':
             return self._portal_login_get(query)
         if path == '/':
@@ -942,6 +1125,10 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._portal_login_post()
         if path == '/logout':
             return self._portal_logout_post()
+        if path == '/language':
+            return self._portal_set_language_post()
+        if path == '/mailbox-scope':
+            return self._portal_set_mailbox_scope_post()
         if self._retired(path):
             return
         match = re.fullmatch(r'/decisions/([1-9][0-9]{0,18})/answer', self.path)
@@ -1407,7 +1594,17 @@ class CardHandler(BaseHTTPRequestHandler):
                     count=int(recovery['uncertain_count']),
                     state_digest=str(recovery['state_digest']),
                 )
-            with decision_pages.use_portal_context(show_status=is_operator):
+            prefs = self._load_user_prefs(principal, conn=conn)
+            eff_lang = prefs.get('language') or self._request_language()
+            if not selected:
+                pref_mb = prefs.get('selected_mailbox')
+                if pref_mb is None:
+                    pref_mb = self._request_mailbox_cookie() or ''
+                if len(read_labels) > 1 and pref_mb in read_labels:
+                    selected = pref_mb
+            with i18n.use_language(eff_lang), decision_pages.use_portal_context(
+                show_status=is_operator, labels=read_labels,
+            ):
                 body = decision_pages.mailbox_recovery_page(
                     recovery,
                     mb_label=label,
@@ -1541,19 +1738,43 @@ class CardHandler(BaseHTTPRequestHandler):
         if not labels or (decision_id is not None and decision_id > decisions.MAX_ID):
             return self._respond(404, '')
         is_operator = self._is_portal_operator(acl, principal, labels)
-        with decision_pages.use_portal_context(show_status=is_operator):
-            return self._portal_get_authed(server, acl, provider, principal, labels, is_operator, query, decision_id)
+        prefs = self._load_user_prefs(principal)
+        eff_lang = prefs.get('language') or self._request_language()
+        pref_mb = prefs.get('selected_mailbox')
+        if pref_mb is None:
+            pref_mb = self._request_mailbox_cookie() or ''
+        if len(labels) <= 1 or pref_mb not in labels:
+            pref_mb = ''
+        with i18n.use_language(eff_lang), decision_pages.use_portal_context(
+            show_status=is_operator, labels=labels,
+        ):
+            return self._portal_get_authed(
+                server, acl, provider, principal, labels, is_operator, query, decision_id,
+                pref_mailbox=pref_mb,
+            )
 
-    def _portal_get_authed(self, server, acl, provider, principal, labels, is_operator, query, decision_id=None):
-        selected = ''
+    def _portal_get_authed(
+        self, server, acl, provider, principal, labels, is_operator, query, decision_id=None,
+        *, pref_mailbox: str = '',
+    ):
+        selected = pref_mailbox
         if decision_id is None and query.startswith('weergave='):
             try:
-                pairs = urllib.parse.parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8)
+                pairs = urllib.parse.parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=12)
                 filters = dict(pairs)
                 view = filters.get('weergave', '')
-                selected = filters.get('mailbox', '')
-                if len(pairs) != len(filters) or (selected and selected not in labels):
-                    return self._respond(404, '')
+                if view == 'mail':
+                    mail_mb = filters.get('mailbox', '')
+                    if len(pairs) != len(filters) or (mail_mb and mail_mb not in labels):
+                        return self._respond(404, '')
+                    selected = pref_mailbox
+                else:
+                    if 'mailbox' in filters:
+                        selected = filters.get('mailbox', '')
+                    else:
+                        selected = pref_mailbox
+                    if len(pairs) != len(filters) or (selected and selected not in labels):
+                        return self._respond(404, '')
                 scoped = [selected] if selected else labels
                 if view == 'status':
                     melding = filters.get('melding', '')
@@ -1654,17 +1875,55 @@ class CardHandler(BaseHTTPRequestHandler):
                 if view == 'mail':
                     uv = filters.get('uv', '')
                     uid = filters.get('uid', '')
-                    if (set(filters) - {'weergave', 'mailbox', 'uv', 'uid'}
-                            or not selected or not re.fullmatch('[0-9]{1,12}', uv)
-                            or not re.fullmatch('[0-9]{1,12}', uid)):
+                    verdict = filters.get('oordeel', '')
+                    q = filters.get('q', '')
+                    number = filters.get('pagina', '0')
+                    toon = filters.get('toon', '')
+                    scope_param = filters.get('scope', '')
+                    if (set(filters) - {'weergave', 'mailbox', 'uv', 'uid', 'oordeel', 'q', 'pagina', 'toon', 'scope'}
+                            or not mail_mb or not re.fullmatch('[0-9]{1,12}', uv)
+                            or not re.fullmatch('[0-9]{1,12}', uid)
+                            or (scope_param and scope_param != 'all' and scope_param not in labels)
+                            or verdict not in portal_read.VERDICT_FILTER_VALUES
+                            or (toon and toon not in portal_read.PORTAL_PAGE_LIMIT_STRS)
+                            or len(q) > 80 or not re.fullmatch('[0-9]{1,5}', number)):
                         return self._respond(404, '')
+                    if scope_param == 'all':
+                        stream_scope = ''
+                    elif scope_param:
+                        stream_scope = scope_param
+                    else:
+                        stream_scope = pref_mailbox if len(labels) > 1 else selected
+                    neighbor_labels = [stream_scope] if stream_scope else labels
                     with contextlib.closing(server.store_factory()) as conn:
-                        row = portal_read.mail_detail(conn, labels, selected, int(uv), int(uid))
-                    if not row:
-                        return self._respond(404, '')
+                        row = portal_read.mail_detail(conn, labels, mail_mb, int(uv), int(uid))
+                        if not row:
+                            return self._respond(404, '')
+                        neighbors = portal_read.mail_detail_neighbors(
+                            conn,
+                            neighbor_labels,
+                            first_seen=float(row.get('first_seen') or 0),
+                            uid=int(row['uid']),
+                            verdict=verdict,
+                            query=q,
+                        )
+                    stream_ctx = {
+                        'oordeel': verdict,
+                        'q': q,
+                        'pagina': number if number != '0' else '',
+                        'toon': toon,
+                        'scope': scope_param,
+                    }
                     return self._respond(
-                        200, portal_pages.mail_detail(row, labels, selected if len(labels) > 1 else '',
-                                                      is_operator=is_operator),
+                        200,
+                        portal_pages.mail_detail(
+                            row,
+                            labels,
+                            stream_scope,
+                            is_operator=is_operator,
+                            stream_context=stream_ctx,
+                            neighbors=neighbors,
+                        ),
                         diagnostics_script=diagnostics_pages.has_report(row.get('analysis')),
                     )
                 if view == 'leren':
@@ -1716,11 +1975,16 @@ class CardHandler(BaseHTTPRequestHandler):
                         headers=leren_headers,
                     )
                 if view == 'statistiek':
-                    if set(filters) - {'weergave', 'mailbox'}:
+                    periode = filters.get('periode', '')
+                    if set(filters) - {'weergave', 'mailbox', 'periode'} or periode not in ('', '7d', '30d'):
                         return self._respond(404, '')
+                    period_days = 7 if periode == '7d' else 30
                     with contextlib.closing(server.store_factory()) as conn:
-                        data = portal_read.statistics_overview(conn, scoped)
-                    return self._respond(200, portal_pages.statistics(data, labels, selected))
+                        data = portal_read.statistics_overview(conn, scoped, days=period_days)
+                    return self._respond(
+                        200,
+                        portal_pages.statistics(data, labels, selected, period_days=period_days),
+                    )
                 if view == 'onderzocht':
                     tab = filters.get('tab', '')
                     outcome = filters.get('uitkomst', '')
@@ -1772,7 +2036,7 @@ class CardHandler(BaseHTTPRequestHandler):
             try:
                 pairs = urllib.parse.parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=5)
                 filters = dict(pairs)
-                selected = filters.get('mailbox', '')
+                selected = filters.get('mailbox', '') if 'mailbox' in filters else pref_mailbox
                 rule = filters.get('regel', '')
                 lowered = filters.get('onterecht', '')
                 number = filters.get('pagina', '0')
@@ -1901,6 +2165,8 @@ class CardHandler(BaseHTTPRequestHandler):
                 if (mailbox in labels and len(labels) > 1
                         and mailbox == d_label):
                     context['mailbox'] = mailbox
+                elif not mailbox and pref_mailbox and pref_mailbox in labels:
+                    context['mailbox'] = pref_mailbox
                 if origin == 'investigations':
                     for field, pattern in (('regel', '[a-z_]{1,48}'), ('onterecht', '1'), ('pagina', '[0-9]{1,6}')):
                         if re.fullmatch(pattern, params.get(field, '')):
@@ -1931,10 +2197,29 @@ class CardHandler(BaseHTTPRequestHandler):
                         token = decision_csrf.issue(key, principal)
                         headers = (('Set-Cookie', decision_csrf.cookie_header(token, secure=secure)),)
                     confirm_script = confirm is None and d['status'] == 'open'
+                next_open_id = None
+                open_remaining = None
+                if d['status'] == 'answered':
+                    active_scope_mb = context.get('mailbox', '')
+                    queue_labels = [active_scope_mb] if active_scope_mb else labels
+                    try:
+                        next_open_id, open_remaining = decision_read.next_open_decision(
+                            conn, queue_labels, exclude_id=decision_id,
+                        )
+                    except Exception:
+                        next_open_id, open_remaining = None, None
                 inv_notice = params.get('inv', '') if params.get('inv') in ('queued', 'exists') else ''
-                body = decision_pages.detail(d, may_answer=may_answer, confirm=confirm,
-                                             token=token, conflict=query == 'unavailable',
-                                             context=context, inv_notice=inv_notice)
+                body = decision_pages.detail(
+                    d,
+                    may_answer=may_answer,
+                    confirm=confirm,
+                    token=token,
+                    conflict=query == 'unavailable',
+                    context=context,
+                    inv_notice=inv_notice,
+                    next_open_id=next_open_id,
+                    open_remaining=open_remaining,
+                )
                 if d['kind'] == 'mail' and diagnostics_pages.has_report(d.get('analysis')):
                     diagnostics_options['diagnostics_script'] = True
         except Exception:

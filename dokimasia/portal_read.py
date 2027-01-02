@@ -63,6 +63,102 @@ def _regclass_exists(cur, regname: str) -> bool:
     return bool(rows and rows[0].get('ok'))
 
 
+_UNSET = object()
+
+
+def get_user_prefs(conn, actor_id: str | None) -> dict[str, str | None]:
+    """Read per-user portal language and mailbox scope preferences (fail-open)."""
+    empty: dict[str, str | None] = {'language': None, 'selected_mailbox': None}
+    actor = str(actor_id or '').strip()
+    if not actor or len(actor) > 128 or conn is None:
+        return empty
+    try:
+        with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY')
+            rows = _safe_query(
+                cur,
+                'SELECT language, selected_mailbox FROM portal_user_prefs WHERE actor_id = %s',
+                (actor,),
+            )
+    except Exception:
+        return empty
+    if not rows:
+        return empty
+    row = rows[0]
+    lang = str(row.get('language') or '').strip().lower() or None
+    raw_mb = row.get('selected_mailbox')
+    mb = None if raw_mb is None else str(raw_mb).strip()
+    return {'language': lang, 'selected_mailbox': mb}
+
+
+def set_user_pref(
+    conn,
+    actor_id: str | None,
+    *,
+    language=_UNSET,
+    selected_mailbox=_UNSET,
+) -> bool:
+    """Persist per-user portal language and/or mailbox scope preference (fail-open)."""
+    actor = str(actor_id or '').strip()
+    if not actor or len(actor) > 128 or conn is None:
+        return False
+    if language is _UNSET and selected_mailbox is _UNSET:
+        return False
+    lang_val = None
+    if language is not _UNSET and language is not None:
+        from . import i18n
+        cand = str(language).strip().lower()
+        lang_val = cand if cand in i18n.SUPPORTED else None
+    mb_val = None
+    if selected_mailbox is not _UNSET and selected_mailbox is not None:
+        cand_mb = str(selected_mailbox).strip()
+        if cand_mb == '':
+            mb_val = ''
+        elif len(cand_mb) <= 64:
+            mb_val = cand_mb
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute('SAVEPOINT portal_prefs_write')
+            try:
+                if language is not _UNSET and selected_mailbox is not _UNSET:
+                    cur.execute(
+                        '''INSERT INTO portal_user_prefs (actor_id, language, selected_mailbox, updated_at)
+                           VALUES (%s, %s, %s, now())
+                           ON CONFLICT (actor_id) DO UPDATE
+                           SET language = EXCLUDED.language,
+                               selected_mailbox = EXCLUDED.selected_mailbox,
+                               updated_at = now()''',
+                        (actor, lang_val, mb_val),
+                    )
+                elif language is not _UNSET:
+                    cur.execute(
+                        '''INSERT INTO portal_user_prefs (actor_id, language, updated_at)
+                           VALUES (%s, %s, now())
+                           ON CONFLICT (actor_id) DO UPDATE
+                           SET language = EXCLUDED.language,
+                               updated_at = now()''',
+                        (actor, lang_val),
+                    )
+                else:
+                    cur.execute(
+                        '''INSERT INTO portal_user_prefs (actor_id, selected_mailbox, updated_at)
+                           VALUES (%s, %s, now())
+                           ON CONFLICT (actor_id) DO UPDATE
+                           SET selected_mailbox = EXCLUDED.selected_mailbox,
+                               updated_at = now()''',
+                        (actor, mb_val),
+                    )
+            except (UndefinedTable, UndefinedColumn, InsufficientPrivilege):
+                cur.execute('ROLLBACK TO SAVEPOINT portal_prefs_write')
+                cur.execute('RELEASE SAVEPOINT portal_prefs_write')
+                return False
+            cur.execute('RELEASE SAVEPOINT portal_prefs_write')
+        return True
+    except Exception:
+        return False
+
+
+
 def _mailbox_profile_rows(cur, scope: list[str]) -> list[dict]:
     """Read per-mailbox profiles via portal_mailbox_profiles (004) with pre-004 mailbox_profile fallback."""
     if not scope:
@@ -857,6 +953,88 @@ def mail_detail(conn, labels, mailbox_label: str, uidvalidity: int, uid: int) ->
         return row
 
 
+def mail_detail_neighbors(
+    conn,
+    labels,
+    *,
+    first_seen: float,
+    uid: int,
+    verdict: str = '',
+    query: str = '',
+) -> dict[str, dict | None]:
+    """Return immediately newer ('prev') and older ('next') mail keys matching the active Mail Stream filter."""
+    empty: dict[str, dict | None] = {'prev': None, 'next': None}
+    scope = _scope(labels)
+    if not scope or conn is None:
+        return empty
+    q_clean = (query or '').strip()[:80]
+    like_pat = f'%{q_clean}%' if q_clean else ''
+    with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        stream_view = (
+            'portal_mail_stream_light'
+            if _regclass_exists(cur, 'portal_mail_stream_light')
+            else 'portal_mail_stream'
+        )
+        has_inv_out = _regclass_exists(cur, 'portal_investigator_outcomes')
+        has_inv_runs = False if has_inv_out else _regclass_exists(cur, 'portal_investigator_runs')
+        inv_view = 'portal_investigator_outcomes' if has_inv_out else ('portal_investigator_runs' if has_inv_runs else None)
+        eff_expr = (
+            "CASE WHEN ir.contract_outcome IN ('soft_clear', 'iban_verified_clear', 'iban_observed_clear') "
+            "AND ir.verdict IS NOT NULL THEN ir.verdict ELSE ms.verdict END"
+        )
+
+        clauses = ['ms.mailbox = ANY(%s)']
+        base_params: list = [scope]
+        join_sql = ''
+        if verdict and inv_view:
+            join_sql = (
+                f'LEFT JOIN {inv_view} ir '
+                'ON ir.mailbox = ms.mailbox AND ir.uidvalidity = ms.uidvalidity AND ir.uid = ms.uid'
+            )
+            if verdict == 'flagged':
+                clauses.append(f"{eff_expr} IN ('review', 'suspicious', 'phishing')")
+            elif verdict in ('safe', 'review', 'suspicious', 'phishing'):
+                clauses.append(f'{eff_expr} = %s')
+                base_params.append(verdict)
+        elif verdict == 'flagged':
+            clauses.append("ms.verdict IN ('review', 'suspicious', 'phishing')")
+        elif verdict in ('safe', 'review', 'suspicious', 'phishing'):
+            clauses.append('ms.verdict = %s')
+            base_params.append(verdict)
+        if like_pat:
+            clauses.append("(ms.from_addr ILIKE %s OR ms.from_domain ILIKE %s OR COALESCE(ms.subject, '') ILIKE %s)")
+            base_params.extend([like_pat, like_pat, like_pat])
+
+        base_where = ' AND '.join(clauses)
+        prev_rows = _safe_query(
+            cur,
+            f'''SELECT ms.mailbox, ms.uidvalidity, ms.uid
+                FROM {stream_view} ms
+                {join_sql}
+                WHERE {base_where}
+                  AND (ms.first_seen > %s OR (ms.first_seen = %s AND ms.uid > %s))
+                ORDER BY ms.first_seen ASC, ms.uid ASC
+                LIMIT 1''',
+            (*base_params, first_seen, first_seen, int(uid)),
+        ) or []
+        next_rows = _safe_query(
+            cur,
+            f'''SELECT ms.mailbox, ms.uidvalidity, ms.uid
+                FROM {stream_view} ms
+                {join_sql}
+                WHERE {base_where}
+                  AND (ms.first_seen < %s OR (ms.first_seen = %s AND ms.uid < %s))
+                ORDER BY ms.first_seen DESC, ms.uid DESC
+                LIMIT 1''',
+            (*base_params, first_seen, first_seen, int(uid)),
+        ) or []
+        return {
+            'prev': dict(prev_rows[0]) if prev_rows else None,
+            'next': dict(next_rows[0]) if next_rows else None,
+        }
+
+
 def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: int = 0, limit: int = LEARNING_DEFAULT_LIMIT) -> dict:
     """Read learned sender/relation profiles, conversation profiles, backfill, packs, and tactic memory."""
     scope = _scope(labels)
@@ -1135,8 +1313,9 @@ def _extract_signal_tags(evidence) -> set[str]:
     return extract_signal_tags(evidence)
 
 
-def statistics_overview(conn, labels) -> dict:
+def statistics_overview(conn, labels, *, days: int = 30) -> dict:
     """Live portal calibration, Agent Harness performance, signal precision, Sent Watch & telemetry."""
+    period_days = 7 if int(days or 30) == 7 else 30
     scope = _scope(labels)
     now = time.time()
     since_7d = now - 7 * 86400
@@ -1144,9 +1323,18 @@ def statistics_overview(conn, labels) -> dict:
     packs_summary = _load_detection_packs_summary()
     out: dict = {
         'generated_at': datetime.fromtimestamp(now, timezone.utc),
+        'period_days': period_days,
         'verdicts_7d': {'total': 0, 'by_verdict': {}, 'by_mailbox': {}},
         'verdicts_30d': {'total': 0, 'by_verdict': {}},
         'decisions_7d': {'total': 0, 'scam': 0, 'valid': 0, 'self': 0},
+        'decisions_30d': {'total': 0, 'scam': 0, 'valid': 0, 'self': 0},
+        'flow': {
+            'total': 0,
+            'triage': {'safe': 0, 'review': 0, 'suspicious': 0, 'phishing': 0, 'other': 0},
+            'investigator': {'cleared': 0, 'held': 0, 'upgraded': 0, 'other': 0, 'total': 0},
+            'decisions': {'scam': 0, 'valid': 0, 'self': 0, 'open': 0},
+        },
+        'daily_series': [],
         'signals_30d': {},
         'signals_all_30d': {},
         'feeds': [],
@@ -1158,7 +1346,9 @@ def statistics_overview(conn, labels) -> dict:
             'available': False,
             'total_7d': 0, 'total_30d': 0,
             'cleared_7d': 0, 'upgraded_7d': 0,
-            'rate_7d_pct': 0.0,
+            'cleared_30d': 0, 'upgraded_30d': 0,
+            'rate_7d_pct': 0.0, 'rate_30d_pct': 0.0,
+            'by_outcome_7d': {},
             'by_outcome_30d': {},
             'top_gate_reasons_30d': [],
             'avg_latency_ms': 0, 'avg_tools': 0.0,
@@ -1233,6 +1423,45 @@ def statistics_overview(conn, labels) -> dict:
         out['verdicts_7d'] = {'total': sum(by_v7.values()), 'by_verdict': by_v7, 'by_mailbox': by_mb7}
         out['verdicts_30d'] = {'total': sum(by_v30.values()), 'by_verdict': by_v30}
 
+        # 1b. Daily mailflow series across the selected period (7d or 30d)
+        from datetime import timedelta
+        from . import decision_read as _dr
+        tz = _dr._active_tz()
+        today_local = datetime.fromtimestamp(now, timezone.utc).astimezone(tz).date()
+        start_day = today_local - timedelta(days=period_days - 1)
+        since_daily = datetime.combine(start_day, datetime.min.time(), tzinfo=tz).timestamp()
+        daily_rows = _safe_query(
+            cur,
+            f'''SELECT (to_timestamp(first_seen) AT TIME ZONE %s)::date AS d,
+                       count(*) FILTER (WHERE verdict = 'safe')::int AS safe_n,
+                       count(*) FILTER (WHERE verdict = 'review')::int AS review_n,
+                       count(*) FILTER (WHERE verdict IN ('suspicious', 'phishing'))::int AS high_n,
+                       count(*)::int AS total_n
+                FROM {v30_view}
+                WHERE mailbox = ANY(%s) AND first_seen >= %s
+                GROUP BY 1
+                ORDER BY 1''',
+            (_dr._active_tz_name(), scope, since_daily),
+        ) or []
+        by_day = {r['d']: r for r in daily_rows if r.get('d') is not None}
+        series: list[dict] = []
+        for offset in range(period_days):
+            cur_d = start_day + timedelta(days=offset)
+            hit = by_day.get(cur_d)
+            safe_n = int(hit['safe_n'] or 0) if hit else 0
+            rev_n = int(hit['review_n'] or 0) if hit else 0
+            high_n = int(hit['high_n'] or 0) if hit else 0
+            tot_n = int(hit['total_n'] or 0) if hit else 0
+            series.append({
+                'day': cur_d.isoformat(),
+                'label': cur_d.strftime('%d-%m'),
+                'safe': safe_n,
+                'review': rev_n,
+                'high': high_n,
+                'total': tot_n,
+            })
+        out['daily_series'] = series
+
         # 2. Human decisions & 30d signal precision (ACL-scoped)
         dec_rows = _safe_query(
             cur,
@@ -1244,6 +1473,7 @@ def statistics_overview(conn, labels) -> dict:
             (scope, since_30d),
         ) or []
         d7 = {'total': 0, 'scam': 0, 'valid': 0, 'self': 0}
+        d30 = {'total': 0, 'scam': 0, 'valid': 0, 'self': 0}
         sig30: dict[str, dict[str, int]] = {}
         for r in dec_rows:
             ch = str(r['choice'] or '')
@@ -1253,6 +1483,13 @@ def statistics_overview(conn, labels) -> dict:
                 'review_valid_link_host', 'review_valid_sister_domain',
             )
             is_self = ch == 'review_self'
+            d30['total'] += 1
+            if is_scam:
+                d30['scam'] += 1
+            elif is_valid:
+                d30['valid'] += 1
+            elif is_self:
+                d30['self'] += 1
             ts = r['decided_at'].timestamp() if r.get('decided_at') else 0.0
             if ts >= since_7d:
                 d7['total'] += 1
@@ -1270,6 +1507,7 @@ def statistics_overview(conn, labels) -> dict:
                 elif is_valid:
                     b['valid'] += 1
         out['decisions_7d'] = d7
+        out['decisions_30d'] = d30
         out['signals_30d'] = sig30
 
         # 2b. All-mail 30d signal detections across Phase 1–4 signals (ACL-scoped, bounded).
@@ -1427,11 +1665,14 @@ def statistics_overview(conn, labels) -> dict:
         if inv_outcome_rows is not None:
             inv = out['investigator']
             inv['available'] = True
+            by_out7: dict[str, int] = {}
             by_out30: dict[str, int] = {}
             tot7 = 0
             tot30 = 0
             clr7 = 0
             upg7 = 0
+            clr30 = 0
+            upg30 = 0
             lat_sum = 0
             lat_tot = 0
             tools_sum = 0
@@ -1440,13 +1681,17 @@ def statistics_overview(conn, labels) -> dict:
                 oc = str(r['outcome'] or '')
                 n7 = int(r['n7'] or 0)
                 n30 = int(r['n30'] or 0)
+                if n7:
+                    by_out7[oc] = by_out7.get(oc, 0) + n7
                 by_out30[oc] = by_out30.get(oc, 0) + n30
                 tot7 += n7
                 tot30 += n30
                 if oc in ('soft_clear', 'iban_verified_clear', 'iban_observed_clear'):
                     clr7 += n7
+                    clr30 += n30
                 elif oc == 'upgrade':
                     upg7 += n7
+                    upg30 += n30
                 lat_sum += int(r['lat_sum'] or 0)
                 lat_tot += int(r['lat_n'] or 0)
                 tools_sum += int(r['tools_sum'] or 0)
@@ -1455,8 +1700,13 @@ def statistics_overview(conn, labels) -> dict:
             inv['total_30d'] = tot30
             inv['cleared_7d'] = clr7
             inv['upgraded_7d'] = upg7
+            inv['cleared_30d'] = clr30
+            inv['upgraded_30d'] = upg30
             v7_tot = int(out['verdicts_7d']['total'] or 0)
+            v30_tot = int(out['verdicts_30d']['total'] or 0)
             inv['rate_7d_pct'] = round(100.0 * tot7 / v7_tot, 1) if v7_tot else 0.0
+            inv['rate_30d_pct'] = round(100.0 * tot30 / v30_tot, 1) if v30_tot else 0.0
+            inv['by_outcome_7d'] = by_out7
             inv['by_outcome_30d'] = by_out30
             if lat_tot > 0:
                 inv['avg_latency_ms'] = int(round(lat_sum / lat_tot))
@@ -1628,6 +1878,52 @@ def statistics_overview(conn, labels) -> dict:
         out['flood_history'] = _flood_history_rows(cur, scope)
         out['conversation_summary'] = _conversation_summary(cur, scope)
         out['backfill'] = _backfill_rows(cur, scope)
+
+        # 10. End-to-end Mail & Decision Flow summary for the active period (7d or 30d)
+        open_q_rows = _safe_query(
+            cur,
+            '''SELECT count(*)::int AS n
+               FROM decision_open_queue
+               WHERE mailbox = ANY(%s) AND published_at <= CURRENT_TIMESTAMP''',
+            (scope,),
+        )
+        open_n = int(open_q_rows[0]['n'] or 0) if open_q_rows else 0
+        v_win = out['verdicts_7d'] if period_days == 7 else out['verdicts_30d']
+        bv_win = v_win.get('by_verdict') or {}
+        d_win = out['decisions_7d'] if period_days == 7 else out['decisions_30d']
+        inv_map = (
+            out['investigator'].get('by_outcome_7d')
+            if period_days == 7
+            else out['investigator'].get('by_outcome_30d')
+        ) or {}
+        inv_cleared = sum(int(inv_map.get(k) or 0) for k in ('soft_clear', 'iban_verified_clear', 'iban_observed_clear'))
+        inv_upgraded = int(inv_map.get('upgrade') or 0)
+        inv_held = int(inv_map.get('keep_human') or 0) + int(inv_map.get('no_change') or 0)
+        inv_total_win = sum(int(v or 0) for v in inv_map.values())
+        inv_other = max(0, inv_total_win - inv_cleared - inv_upgraded - inv_held)
+        out['flow'] = {
+            'total': int(v_win.get('total') or 0),
+            'triage': {
+                'safe': int(bv_win.get('safe') or 0),
+                'review': int(bv_win.get('review') or 0),
+                'suspicious': int(bv_win.get('suspicious') or 0),
+                'phishing': int(bv_win.get('phishing') or 0),
+                'other': int(bv_win.get('overig') or 0),
+            },
+            'investigator': {
+                'cleared': inv_cleared,
+                'held': inv_held,
+                'upgraded': inv_upgraded,
+                'other': inv_other,
+                'total': inv_total_win,
+            },
+            'decisions': {
+                'scam': int(d_win.get('scam') or 0),
+                'valid': int(d_win.get('valid') or 0),
+                'self': int(d_win.get('self') or 0),
+                'open': open_n,
+            },
+        }
 
     return out
 
